@@ -1,0 +1,15 @@
+.humanize/
+__pycache__/
+
+# Workspace repositories managed outside this orchestration repo.
+/triton-ascend/
+/AscendNPU-IR/
+/flash-attention/
+/qemu/
+/llvm-project/
+/toolchains/
+
+# Local build and artifact roots.
+/build/
+/install/
+/artifacts/
