@@ -25,9 +25,255 @@ import os
 import sysconfig
 import subprocess
 import importlib
+import struct
+from typing import List
+
+import numpy as np
 import torch
 from triton.backends.ascend.utils import _get_llvm_path
 from triton.backends.compiler import GPUTarget
+
+
+def _is_riscv_qemu_mode(metadata) -> bool:
+    target_triple = getattr(metadata, "target_triple", "")
+    return target_triple.startswith("riscv64")
+
+
+def _normalize_asm_source(kernel):
+    return kernel if isinstance(kernel, str) else kernel.decode("utf-8")
+
+
+def _get_clang_riscv_args(packed_metadata):
+    march = packed_metadata.get("clang_march", "rv64gcv_zfh_zvl128b")
+    args = [
+        "--target=riscv64-unknown-linux-gnu",
+        "-fuse-ld=lld",
+        "-nostdlib",
+        "-static",
+        "-Wl,-e,_start",
+        "-Wl,--build-id=none",
+        f"-march={march}",
+    ]
+    target_abi = packed_metadata.get("target_abi", "")
+    if target_abi:
+        args.append(f"-mabi={target_abi}")
+    return args
+
+
+def _scalar_arg_bits(value, ty: str) -> int:
+    if ty in ("i1", "i8", "i16", "i32", "i64", "u32", "u64"):
+        return int(value) & 0xFFFFFFFFFFFFFFFF
+    if ty in ("fp32", "f32"):
+        return struct.unpack("<I", struct.pack("<f", float(value)))[0]
+    if ty == "fp64":
+        return struct.unpack("<Q", struct.pack("<d", float(value)))[0]
+    if ty in ("fp16", "bf16"):
+        tensor = torch.tensor([float(value)], dtype=torch.float16)
+        return int(tensor.view(torch.uint16)[0].item())
+    raise NotImplementedError(f"Unsupported scalar type for RISCV guest runner: {ty}")
+
+
+def _write_tensor_bytes(path: Path, tensor: torch.Tensor):
+    host_tensor = tensor.detach().cpu().contiguous()
+    path.write_bytes(host_tensor.view(torch.uint8).numpy().tobytes())
+    return host_tensor
+
+
+def _read_tensor_bytes(path: Path, original: torch.Tensor, host_template: torch.Tensor):
+    raw = path.read_bytes()
+    byte_tensor = torch.from_numpy(np.frombuffer(raw, dtype=np.uint8).copy())
+    updated = host_template.clone()
+    expected_num_bytes = updated.numel() * updated.element_size()
+    if byte_tensor.numel() != expected_num_bytes:
+        raise RuntimeError(
+            f"Unexpected output size for {path}: got {byte_tensor.numel()} bytes, "
+            f"expected {expected_num_bytes}"
+        )
+    updated.view(torch.uint8).copy_(byte_tensor)
+    with torch.no_grad():
+        original.copy_(updated.to(device=original.device, dtype=original.dtype))
+
+
+def _generate_riscv_guest_src(signature_items, kernel_name: str) -> str:
+    def _c_scalar_type(ty: str) -> str:
+        return {
+            "i1": "int",
+            "i8": "signed char",
+            "i16": "short",
+            "i32": "int",
+            "i64": "long long",
+            "u32": "unsigned int",
+            "u64": "unsigned long long",
+            "fp16": "unsigned short",
+            "bf16": "unsigned short",
+            "fp32": "float",
+            "f32": "float",
+            "fp64": "double",
+        }[ty]
+
+    extern_args: List[str] = []
+    setup_lines: List[str] = []
+    call_args: List[str] = []
+    save_lines: List[str] = []
+    ptr_index = 0
+
+    for arg_index, (_, ty) in enumerate(signature_items):
+        if ty.startswith("*"):
+            var_name = f"arg{arg_index}"
+            extern_args.append(f"void *{var_name}")
+            setup_lines.append(
+                f"  void *{var_name} = load_arg_buffer(argv[2 + {ptr_index}], metas[{arg_index}].size_bytes);"
+            )
+            save_lines.append(
+                f"  save_arg_buffer(argv[2 + {ptr_index}], {var_name}, metas[{arg_index}].size_bytes);"
+            )
+            call_args.append(var_name)
+            ptr_index += 1
+            continue
+
+        c_type = _c_scalar_type(ty)
+        var_name = f"arg{arg_index}"
+        extern_args.append(f"{c_type} {var_name}")
+        if ty in ("fp32", "f32"):
+            setup_lines.append(
+                f"  union {{ unsigned int u; float f; }} {var_name}_bits; {var_name}_bits.u = (unsigned int)metas[{arg_index}].value_bits; float {var_name} = {var_name}_bits.f;"
+            )
+        elif ty == "fp64":
+            setup_lines.append(
+                f"  union {{ unsigned long long u; double f; }} {var_name}_bits; {var_name}_bits.u = metas[{arg_index}].value_bits; double {var_name} = {var_name}_bits.f;"
+            )
+        elif ty in ("fp16", "bf16"):
+            setup_lines.append(
+                f"  unsigned short {var_name} = (unsigned short)metas[{arg_index}].value_bits;"
+            )
+        else:
+            setup_lines.append(
+                f"  {c_type} {var_name} = ({c_type})metas[{arg_index}].value_bits;"
+            )
+        call_args.append(var_name)
+
+    return f"""typedef unsigned long ulong;
+typedef unsigned long long u64;
+typedef long s64;
+
+struct arg_meta {{
+  u64 size_bytes;
+  u64 value_bits;
+}};
+
+static s64 syscall6(s64 n, s64 a0, s64 a1, s64 a2, s64 a3, s64 a4, s64 a5) {{
+  register s64 x10 asm("a0") = a0;
+  register s64 x11 asm("a1") = a1;
+  register s64 x12 asm("a2") = a2;
+  register s64 x13 asm("a3") = a3;
+  register s64 x14 asm("a4") = a4;
+  register s64 x15 asm("a5") = a5;
+  register s64 x17 asm("a7") = n;
+  asm volatile("ecall" : "+r"(x10) : "r"(x11), "r"(x12), "r"(x13), "r"(x14), "r"(x15), "r"(x17) : "memory");
+  return x10;
+}}
+
+static s64 sys_openat(s64 dirfd, const char *path, s64 flags, s64 mode) {{
+  return syscall6(56, dirfd, (s64)path, flags, mode, 0, 0);
+}}
+
+static s64 sys_close(s64 fd) {{
+  return syscall6(57, fd, 0, 0, 0, 0, 0);
+}}
+
+static s64 sys_lseek(s64 fd, s64 off, s64 whence) {{
+  return syscall6(62, fd, off, whence, 0, 0, 0);
+}}
+
+static s64 sys_read(s64 fd, void *buf, ulong count) {{
+  return syscall6(63, fd, (s64)buf, count, 0, 0, 0);
+}}
+
+static s64 sys_write(s64 fd, const void *buf, ulong count) {{
+  return syscall6(64, fd, (s64)buf, count, 0, 0, 0);
+}}
+
+static void *sys_mmap(void *addr, ulong len, s64 prot, s64 flags, s64 fd, s64 off) {{
+  return (void *)syscall6(222, (s64)addr, len, prot, flags, fd, off);
+}}
+
+static void sys_exit(s64 code) {{
+  syscall6(93, code, 0, 0, 0, 0, 0);
+  __builtin_unreachable();
+}}
+
+static s64 read_full(s64 fd, void *buf, ulong count) {{
+  ulong done = 0;
+  while (done < count) {{
+    s64 ret = sys_read(fd, (char *)buf + done, count - done);
+    if (ret <= 0)
+      return ret;
+    done += (ulong)ret;
+  }}
+  return (s64)done;
+}}
+
+static s64 write_full(s64 fd, const void *buf, ulong count) {{
+  ulong done = 0;
+  while (done < count) {{
+    s64 ret = sys_write(fd, (const char *)buf + done, count - done);
+    if (ret <= 0)
+      return ret;
+    done += (ulong)ret;
+  }}
+  return (s64)done;
+}}
+
+static void *alloc_rw_buffer(ulong size) {{
+  if (size == 0)
+    return (void *)0;
+  return sys_mmap((void *)0, size, 0x1 | 0x2, 0x02 | 0x20, -1, 0);
+}}
+
+static void *load_arg_buffer(const char *path, ulong size) {{
+  void *buf = alloc_rw_buffer(size);
+  s64 fd = sys_openat(-100, path, 0, 0);
+  if (fd < 0)
+    sys_exit(3);
+  if (size > 0 && read_full(fd, buf, size) < 0)
+    sys_exit(4);
+  sys_close(fd);
+  return buf;
+}}
+
+static void save_arg_buffer(const char *path, void *buf, ulong size) {{
+  s64 fd = sys_openat(-100, path, 0x1 | 0x40 | 0x200, 0644);
+  if (fd < 0)
+    sys_exit(5);
+  if (size > 0 && write_full(fd, buf, size) < 0)
+    sys_exit(6);
+  sys_close(fd);
+}}
+
+extern void {kernel_name}({", ".join(extern_args)});
+
+void _start(void) {{
+  register ulong *sp asm("sp");
+  ulong argc = sp[0];
+  char **argv = (char **)&sp[1];
+  struct arg_meta metas[{len(signature_items)}];
+
+  if (argc < {2 + ptr_index})
+    sys_exit(2);
+
+  s64 fd = sys_openat(-100, argv[1], 0, 0);
+  if (fd < 0)
+    sys_exit(1);
+  if (read_full(fd, metas, sizeof(metas)) < 0)
+    sys_exit(7);
+  sys_close(fd);
+
+{chr(10).join(setup_lines)}
+  {kernel_name}({", ".join(call_args)});
+{chr(10).join(save_lines)}
+  sys_exit(0);
+}}
+"""
 
 # TODO: temporarily fake CPUUtils class
 class CPUUtils(object):
@@ -52,10 +298,13 @@ class CPUUtils(object):
 class CPULauncher(object):
     def __init__(self, src, metadata):
         kernel_name = metadata.name.split()[0]
-        signature = src.signature
-        constants = src.constants
-        launcher_src = generate_cpu_wrapper_src(constants, signature, kernel_name)
-        self.launch = compile_module(launcher_src)
+        self.signature_items = list(src.signature.items())
+        self.constants = src.constants
+        if _is_riscv_qemu_mode(metadata):
+            self.launch = make_riscv_qemu_launcher(self.signature_items, kernel_name)
+        else:
+            launcher_src = generate_cpu_wrapper_src(self.constants, src.signature, kernel_name)
+            self.launch = compile_module(launcher_src)
 
     def __call__(self, *args, **kwargs):
         self.launch(*args, **kwargs)
@@ -108,60 +357,116 @@ class CPUDriver:
 
 # the template is from triton-adapter HEAD. Wrapping the generated kernel assembly into a python module
 def generate_cpu_wrapper_src(constants, signature, kernel_name):
-    def _ty_to_cpp(ty):
-        if ty[0] == '*':
-            return "void*"
-        return {
-            "i1": "int32_t",
-            "i8": "int8_t",
-            "i16": "int16_t",
-            "i32": "int32_t",
-            "i64": "int64_t",
-            "u32": "uint32_t",
-            "u64": "uint64_t",
-            "fp16": "float",
-            "bf16": "float",
-            "fp32": "float",
-            "f32": "float",
-            "fp64": "double",
-        }[ty]
-    
-    def _extracted_ty(ty):
-        if ty[0] == '*':
-            return "PyObject*"
-        return {
-            'i1': 'int32_t',
-            'i32': 'int32_t',
-            'i64': 'int64_t',
-            'u32': 'uint32_t',
-            'u64': 'uint64_t',
-            'fp16': 'float',
-            'bf16': 'float',
-            'fp32': 'float',
-            'f32': 'float',
-            'fp64': 'double',
-        }[ty]
+    return f"""
+#include <Python.h>
 
-    def _format_of(ty):
-        return {
-            "PyObject*": "O",
-            "float": "f",
-            "double": "d",
-            "long": "l",
-            "uint32_t": "I",
-            "int32_t": "i",
-            "uint64_t": "K",
-            "int64_t": "L",
-        }[ty]
-    
-    def _generate_launcher(constants, signature, kernel_name):
-        arg_decls = ', '.join(f"{_ty_to_cpp(ty)} arg{i}" for i, ty in signature.items())
-        format = "iiiOOO" + ''.join([_format_of(_extracted_ty(ty)) for ty in signature.values()])
-        # to be filled
-        return f"""
-        """
-    launcher_src = _generate_launcher(constants, signature, kernel_name)
-    return launcher_src
+static PyObject *launch(PyObject *self, PyObject *args) {{
+  PyErr_SetString(
+      PyExc_NotImplementedError,
+      "Native host CPU launcher is not implemented for Ascend Triton; use the RISCV/QEMU path instead.");
+  return NULL;
+}}
+
+static PyMethodDef ModuleMethods[] = {{
+    {{"launch", launch, METH_VARARGS, "Fallback CPU launcher entry point."}},
+    {{NULL, NULL, 0, NULL}},
+}};
+
+static struct PyModuleDef ModuleDef = {{
+    PyModuleDef_HEAD_INIT,
+    "__triton_adapter_ref_cpu_kernel_launcher",
+    NULL,
+    -1,
+    ModuleMethods,
+}};
+
+PyMODINIT_FUNC PyInit___triton_adapter_ref_cpu_kernel_launcher(void) {{
+  return PyModule_Create(&ModuleDef);
+}}
+"""
+
+
+def _compile_riscv_guest_elf(asm_src: str, signature_items, packed_metadata):
+    kernel_name = packed_metadata["kernel_name"]
+    cache = get_cache_manager(packed_metadata["hash"])
+    filename = f"{kernel_name}_riscv64_qemu.elf"
+    cache_path = cache.get_file(filename)
+    if cache_path is not None:
+        return cache_path
+
+    guest_src = _generate_riscv_guest_src(signature_items, kernel_name)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmpdir = Path(tmpdir)
+        asm_src_path = tmpdir / "kernel.s"
+        guest_src_path = tmpdir / "guest_runner.c"
+        elf_path = tmpdir / "kernel.elf"
+        asm_src_path.write_text(asm_src)
+        guest_src_path.write_text(guest_src)
+
+        if packed_metadata.get("debug"):
+            dump_manager = get_dump_manager(packed_metadata["hash"])
+            dump_manager.put(guest_src, "kernel_riscv_guest_runner.c", binary=False)
+            dump_manager.put(asm_src, "kernel_riscv_guest_kernel.s", binary=False)
+
+        clang_cmd = [
+            _get_llvm_path("bin", "clang"),
+            *_get_clang_riscv_args(packed_metadata),
+            str(guest_src_path),
+            str(asm_src_path),
+            "-o",
+            str(elf_path),
+        ]
+        subprocess.check_call(clang_cmd)
+        with open(elf_path, "rb") as f:
+            return cache.put(f.read(), filename, binary=True)
+
+
+def make_riscv_qemu_launcher(signature_items, kernel_name):
+    def launch(gridX, gridY, gridZ, stream, cu_function,
+               packed_metadata, launch_metadata,
+               launch_enter_hook, launch_exit_hook,
+               *args):
+        qemu_executable = packed_metadata.get("qemu_executable", "qemu-riscv64")
+        qemu_sysroot = packed_metadata.get("qemu_sysroot", "")
+        qemu_cpu = packed_metadata.get("qemu_cpu", "")
+        asm_src = _normalize_asm_source(cu_function)
+        elf_path = _compile_riscv_guest_elf(asm_src, signature_items, packed_metadata)
+
+        ptr_paths = []
+        staged_tensors = []
+        meta_words = []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmpdir = Path(tmpdir)
+            meta_path = tmpdir / "meta.bin"
+
+            for arg_index, ((_, ty), arg) in enumerate(zip(signature_items, args)):
+                if ty.startswith("*"):
+                    if not isinstance(arg, torch.Tensor):
+                        raise TypeError(
+                            f"RISCV CPU backend currently expects tensor arguments for pointer parameter {arg_index}"
+                        )
+                    ptr_path = tmpdir / f"arg{arg_index}.bin"
+                    host_tensor = _write_tensor_bytes(ptr_path, arg)
+                    staged_tensors.append((arg, host_tensor, ptr_path))
+                    ptr_paths.append(str(ptr_path))
+                    meta_words.extend([host_tensor.numel() * host_tensor.element_size(), 0])
+                else:
+                    meta_words.extend([0, _scalar_arg_bits(arg, ty)])
+
+            meta_path.write_bytes(struct.pack("<" + "QQ" * len(signature_items), *meta_words))
+
+            cmd = [qemu_executable]
+            if qemu_cpu:
+                cmd += ["-cpu", qemu_cpu]
+            if qemu_sysroot:
+                cmd += ["-L", qemu_sysroot]
+            cmd += [elf_path, str(meta_path), *ptr_paths]
+            subprocess.check_call(cmd)
+
+            for original, host_tensor, ptr_path in staged_tensors:
+                _read_tensor_bytes(ptr_path, original, host_tensor)
+
+    return launch
 
 def compile_module(launcher_src):
     # This function was renamed and made public in Python 3.10
@@ -192,7 +497,10 @@ def compile_module(launcher_src):
                     dump_manager = get_dump_manager(packed_metadata["hash"])
                     dump_manager.put(launcher_src, "kernel_cpu_launcher.cxx", binary=False)
                 so_path = os.path.join(tmpdir, "kernel.so")
-                Path(asm_src_path).write_bytes(asm_src)
+                if isinstance(asm_src, bytes):
+                    Path(asm_src_path).write_bytes(asm_src)
+                else:
+                    Path(asm_src_path).write_text(asm_src)
                 Path(launcher_src_path).write_text(launcher_src)
                 # Compile it together.
                 subprocess.check_call([_get_llvm_path("bin", "clang++"), launcher_src_path, asm_src_path, f"-I{py_include_dir}", f"-I{Path(__file__).resolve().parent}", "-shared", "-fPIC", "-o", so_path])

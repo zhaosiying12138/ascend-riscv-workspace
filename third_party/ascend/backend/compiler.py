@@ -148,8 +148,46 @@ def make_ttir(mod, metadata, opt):
         dump_manager = get_dump_manager(metadata["hash"])
         print(f"Dumping intermediate results to {dump_manager.cache_dir}")
         dump_manager.put(str(mod), "kernel.ttir.mlir", binary=False)
+    _emit_artifact(metadata, opt, "kernel.ttir.mlir", str(mod))
 
     return mod
+
+
+def ttir_to_hivm(mod, metadata, opt):
+    pm = ir.pass_manager(mod.context)
+    pm.enable_debug()
+    enable_mask_fallback_conversion = metadata["enable_mask_fallback_conversion"]
+    optimize_dynamic_offset = metadata["optimize_dynamic_offset"]
+    auto_blockify_size = metadata["auto_blockify_size"]
+    compile_on_910_95 = metadata["compile_on_910_95"]
+    force_simt_template = metadata["force_simt_template"]
+    if not _is_auto_map_parallel_blocks_enabled():
+        auto_blockify_size = 1
+    ascend.passes.ttir.add_auto_blockify(pm, auto_blockify_size)
+    ascend.passes.ttir.add_triton_to_structure(
+        pm,
+        enable_mask_fallback_conversion,
+        optimize_dynamic_offset
+    )
+    ascend.passes.ttir.add_discrete_mask_access_conversion(
+        pm,
+        compile_on_910_95,
+        force_simt_template
+    )
+    ascend.passes.ttir.add_triton_to_annotation(pm)
+    ascend.passes.ttir.add_triton_to_unstructure(
+        pm,
+        compile_on_910_95,
+        force_simt_template
+    )
+    ascend.passes.ttir.add_triton_to_hivm(pm)
+    pm.run(mod)
+    hivm_code = str(mod)
+    if opt.debug:
+        dump_manager = get_dump_manager(metadata["hash"])
+        dump_manager.put(hivm_code, "kernel.hivm.mlir", binary=False)
+    _emit_artifact(metadata, opt, "kernel.hivm.mlir", hivm_code)
+    return hivm_code
 
 
 def ttir_to_linalg(mod, metadata, opt, *, named_ops=False):
@@ -1129,6 +1167,22 @@ class AscendBackend(BaseBackend):
         return options
 
     def pack_metadata(self, metadata):
+        if self.target.backend == "cpu":
+            return {
+                "kernel_name": metadata.name.split()[0],
+                "hash": metadata.hash,
+                "debug": metadata.debug,
+                "target_triple": metadata.target_triple,
+                "target_cpu": metadata.target_cpu,
+                "target_features": metadata.target_features,
+                "target_abi": metadata.target_abi,
+                "target_sysroot": metadata.target_sysroot,
+                "qemu_executable": metadata.qemu_executable,
+                "qemu_cpu": metadata.qemu_cpu,
+                "qemu_sysroot": metadata.qemu_sysroot,
+                "emit_artifacts_dir": metadata.emit_artifacts_dir,
+                "clang_march": "rv64gcv_zfh_zvl128b",
+            }
         # collect necessary metadata to launch kernels
         # TORCHINDUCTOR_UNIQUE_KERNEL_NAMES=1 could set unique name.
         # Get this name as the kernel_name to CANN runtime.
@@ -1189,6 +1243,11 @@ class AscendBackend(BaseBackend):
                 )
         else:
             stages["ttir"] = lambda src, metadata: make_ttir(src, metadata, options)
+            if options.stop_after_hivm:
+                stages["hivm"] = lambda src, metadata: ttir_to_hivm(
+                    src, metadata, options
+                )
+                return
             stages["ttadapter"] = lambda src, metadata: ttir_to_linalg(
                 src, metadata, options
             )

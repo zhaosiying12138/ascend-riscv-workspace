@@ -311,9 +311,15 @@ def compile(src, target=None, options=None, _env_vars=None):
             print(f"Creating new locations for {ir_full_name}")
         module = next_module
     # write-back metadata
-    metadata_group[metadata_filename] = fn_cache_manager.put(json.dumps(metadata, default=vars), metadata_filename,
+    metadata_json = json.dumps(metadata, default=vars)
+    metadata_group[metadata_filename] = fn_cache_manager.put(metadata_json, metadata_filename,
                                                              binary=False)
     fn_cache_manager.put_group(metadata_filename, metadata_group)
+    emit_artifacts_dir = metadata.get("emit_artifacts_dir", "")
+    if emit_artifacts_dir:
+        artifact_dir = Path(emit_artifacts_dir) / metadata["hash"]
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        (artifact_dir / "metadata.json").write_text(metadata_json)
     # Compilation completed, disabling multithreading in context.
     # This is needed to safely finalize threads pool inside context: if current process forks before
     # python GC deletes context object, thread pool in child process will be invalid, which could
