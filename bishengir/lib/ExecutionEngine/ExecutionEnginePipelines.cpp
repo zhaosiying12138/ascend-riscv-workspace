@@ -26,6 +26,7 @@
 #include "mlir/Dialect/Bufferization/Transforms/Passes.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/Passes.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/Transforms/Passes.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/Passes.h"
@@ -35,6 +36,35 @@ using namespace mlir;
 //===----------------------------------------------------------------------===//
 // Pipeline implementation.
 //===----------------------------------------------------------------------===//
+
+namespace {
+
+class SetLLVMModuleTargetPass
+    : public PassWrapper<SetLLVMModuleTargetPass, OperationPass<ModuleOp>> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SetLLVMModuleTargetPass)
+
+  SetLLVMModuleTargetPass(StringRef targetTriple, StringRef dataLayout)
+      : targetTriple(targetTriple.str()), dataLayout(dataLayout.str()) {}
+
+  void runOnOperation() override {
+    ModuleOp module = getOperation();
+    if (!targetTriple.empty()) {
+      module->setAttr(LLVM::LLVMDialect::getTargetTripleAttrName(),
+                      StringAttr::get(module.getContext(), targetTriple));
+    }
+    if (!dataLayout.empty()) {
+      module->setAttr(LLVM::LLVMDialect::getDataLayoutAttrName(),
+                      StringAttr::get(module.getContext(), dataLayout));
+    }
+  }
+
+private:
+  std::string targetTriple;
+  std::string dataLayout;
+};
+
+} // namespace
 
 void execution_engine::buildCPURunnerPipeline(
     OpPassManager &pm, const CPURunnerPipelineOptions &options) {
@@ -84,6 +114,10 @@ void execution_engine::buildCPURunnerPipeline(
   pm.addPass(createConvertIndexToLLVMPass());
   pm.addPass(createArithToLLVMConversionPass());
   pm.addPass(createReconcileUnrealizedCastsPass());
+  if (!options.targetTriple.empty() || !options.dataLayout.empty()) {
+    pm.addPass(std::make_unique<SetLLVMModuleTargetPass>(
+        options.targetTriple, options.dataLayout));
+  }
 }
 
 //===----------------------------------------------------------------------===//

@@ -21,6 +21,7 @@
 #ifndef BISHENGIR_EXECUTION_ENGINE_TRANSFORMS_PASSES_H
 #define BISHENGIR_EXECUTION_ENGINE_TRANSFORMS_PASSES_H
 
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Pass/Pass.h"
 
 namespace mlir {
@@ -58,6 +59,16 @@ struct CPURunnerPipelineOptions
       ::llvm::cl::desc("Name of the wrapper function to be generated for the "
                        "single host entry function provided."),
       ::llvm::cl::init("main")};
+
+  PassOptions::Option<std::string> targetTriple{
+      *this, "target-triple",
+      ::llvm::cl::desc("LLVM target triple attached to the final module."),
+      ::llvm::cl::init("")};
+
+  PassOptions::Option<std::string> dataLayout{
+      *this, "data-layout",
+      ::llvm::cl::desc("LLVM data layout attached to the final module."),
+      ::llvm::cl::init("")};
 };
 
 /// Create a pipeline to lower everything to be compatible with the CPU runner.
