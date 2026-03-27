@@ -1,8 +1,27 @@
+import os
+
 from ..backends import backends
 from ..backends import DriverBase
 
 
+def _get_forced_backend_name():
+    forced = os.environ.get("TRITON_ACTIVE_BACKEND", "").strip()
+    if forced:
+        return forced
+    if os.environ.get("TRITON_CPU_BACKEND_ARCH"):
+        return "ascend"
+    return ""
+
+
 def _create_driver():
+    forced_backend = _get_forced_backend_name()
+    if forced_backend:
+        if forced_backend not in backends:
+            raise RuntimeError(f"Requested backend override '{forced_backend}' is not registered: {sorted(backends)}")
+        forced_driver = backends[forced_backend].driver
+        if not forced_driver.is_active():
+            raise RuntimeError(f"Requested backend override '{forced_backend}' is not active")
+        return forced_driver()
     actives = [x.driver for x in backends.values() if x.driver.is_active()]
     if len(actives) != 1:
         raise RuntimeError(f"{len(actives)} active drivers ({actives}). There should only be one.")

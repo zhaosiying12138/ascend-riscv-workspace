@@ -36,6 +36,8 @@ from triton.backends.ascend.utils import (
     _check_bishengir_api_change,
     _check_bishengir_able_save_ir,
     _check_bishengir_is_regbased,
+    _get_ascendnpu_ir_hivm_tool_path,
+    _get_bishengir_opt_path,
     _enable_unpublished_feature,
     _enable_print_ub_bits,
     _enable_dump_memory_info,
@@ -73,6 +75,7 @@ DEFAULT_RISCV_TARGET_TRIPLE = "riscv64-unknown-linux-gnu"
 DEFAULT_RISCV_TARGET_CPU = "generic-rv64"
 DEFAULT_RISCV_TARGET_FEATURES = "+m,+a,+f,+d,+c,+v,+zfh,+zvl128b"
 DEFAULT_RISCV_TARGET_ABI = "lp64d"
+DEFAULT_RISCV_DATA_LAYOUT = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
 
 
 def _get_cpu_target_options(opt):
@@ -327,6 +330,62 @@ def linalg_to_llir(linalg: str, metadata, opt):
         return Path(llir_path).read_text()
 
 
+def hivm_to_llvmmlir(hivm: str, metadata, opt):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmpdir = Path(tmpdir)
+        hivm_path = tmpdir / "kernel.hivm.mlir"
+        llvm_mlir_path = tmpdir / "kernel.llvm.mlir"
+        llvm_ll_path = tmpdir / "kernel.ll"
+        hivm_path.write_text(hivm)
+        tool_path = _get_ascendnpu_ir_hivm_tool_path()
+        bishengir_opt_path = _get_bishengir_opt_path()
+        mlir_translate_path = _get_mlir_path("bin", "mlir-translate")
+        target = _get_cpu_target_options(opt)
+        data_layout = getattr(opt, "target_data_layout", "")
+        subprocess.check_call(
+            [
+                "python3",
+                tool_path,
+                "--input",
+                str(hivm_path),
+                "--output-llvm-mlir",
+                str(llvm_mlir_path),
+                "--output-llvm-ir",
+                str(llvm_ll_path),
+                "--target-triple",
+                target["triple"],
+                "--data-layout",
+                data_layout,
+                "--bishengir-opt",
+                bishengir_opt_path,
+                "--mlir-translate",
+                mlir_translate_path,
+            ]
+        )
+        llvm_mlir = llvm_mlir_path.read_text()
+        _emit_artifact(metadata, opt, "kernel.llvm.mlir", llvm_mlir)
+        _emit_artifact(metadata, opt, "kernel.ll", llvm_ll_path.read_text())
+        if opt.debug:
+            dump_manager = get_dump_manager(metadata["hash"])
+            dump_manager.put(llvm_mlir, "kernel.llvm.mlir", binary=False)
+            dump_manager.put(llvm_ll_path.read_text(), "kernel.ll", binary=False)
+        return llvm_mlir
+
+
+def llvmmlir_to_llir(llvm_mlir: str, metadata, opt):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        llvm_mlir_path = Path(tmpdir) / "kernel.llvm.mlir"
+        llir_path = Path(tmpdir) / "kernel.ll"
+        llvm_mlir_path.write_text(llvm_mlir)
+        mlir_translate_path = _get_mlir_path("bin", "mlir-translate")
+        subprocess.check_call(
+            [mlir_translate_path, str(llvm_mlir_path), "--mlir-to-llvmir", "-o", str(llir_path)]
+        )
+        llir = llir_path.read_text()
+        _emit_artifact(metadata, opt, "kernel.ll", llir)
+        return llir
+
+
 def llir_to_cpuasm(llir: str, metadata, opt):
     # add metadata at final stage
     # Note: Compiled Kernel requires to estimate size of shared memory to occupy
@@ -335,6 +394,7 @@ def llir_to_cpuasm(llir: str, metadata, opt):
     # We can get a function name (C naming) from
     # LLVM-IR by getting the first "define void @".
     fn_name = llir.split("define void @")[1].split("(")[0].strip()
+    metadata["kernel_name"] = fn_name
     metadata["name"] = fn_name + " cpu"
     with tempfile.TemporaryDirectory() as tmpdir:
         src_path = os.path.join(tmpdir, "kernel.ll")
@@ -386,6 +446,45 @@ def llir_to_cpuasm(llir: str, metadata, opt):
 
         # Actually it's text-format assembly.  Use read_text().
         return Path(dst_path).read_text()
+
+
+def cpuasm_to_cpuelf(cpuasm: str, metadata, opt):
+    from triton.backends.ascend.cpu_driver import (
+        _generate_riscv_guest_src,
+        _get_clang_riscv_args,
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmpdir = Path(tmpdir)
+        asm_src_path = tmpdir / "kernel.s"
+        guest_src_path = tmpdir / "guest_runner.c"
+        elf_path = tmpdir / "kernel.elf"
+        asm_src_path.write_text(cpuasm)
+        signature_items = list(metadata["signature"].items())
+        guest_src = _generate_riscv_guest_src(signature_items, metadata["kernel_name"])
+        guest_src_path.write_text(guest_src)
+        packed_metadata = {
+            "hash": metadata["hash"],
+            "emit_artifacts_dir": getattr(opt, "emit_artifacts_dir", ""),
+            "target_abi": getattr(opt, "target_abi", ""),
+            "clang_march": "rv64gcv_zfh_zvl128b",
+        }
+        clang_cmd = [
+            _get_llvm_path("bin", "clang"),
+            *_get_clang_riscv_args(packed_metadata),
+            str(guest_src_path),
+            str(asm_src_path),
+            "-o",
+            str(elf_path),
+        ]
+        subprocess.check_call(clang_cmd)
+        elf_bytes = elf_path.read_bytes()
+        _emit_artifact(metadata, opt, "kernel.elf", elf_bytes)
+        objdump_path = _get_llvm_path("bin", "llvm-objdump")
+        if os.path.exists(objdump_path):
+            disasm = subprocess.check_output([objdump_path, "-d", str(elf_path)], text=True)
+            _emit_artifact(metadata, opt, "kernel.disasm", disasm)
+        return elf_bytes
 
 
 def __get_metadata_attr_by_callback(lib, postfix: str, metadata, meta_key: str):
@@ -1034,10 +1133,12 @@ class CPUOptions:
     debug: bool = False
     llvm_version: int = 15
     kernel_name: str = "triton_"
+    binary_ext: str = "cpuasm"
     target_triple: str = ""
     target_cpu: str = ""
     target_features: str = ""
     target_abi: str = ""
+    target_data_layout: str = ""
     target_sysroot: str = ""
     qemu_executable: str = "qemu-riscv64"
     qemu_cpu: str = ""
@@ -1070,10 +1171,13 @@ class CPUOptions:
                 object.__setattr__(self, "target_features", DEFAULT_RISCV_TARGET_FEATURES)
             if not self.target_abi:
                 object.__setattr__(self, "target_abi", DEFAULT_RISCV_TARGET_ABI)
+            if not self.target_data_layout:
+                object.__setattr__(self, "target_data_layout", DEFAULT_RISCV_DATA_LAYOUT)
             if not self.target_sysroot and os.path.isdir("/usr/riscv64-linux-gnu"):
                 object.__setattr__(self, "target_sysroot", "/usr/riscv64-linux-gnu")
             if not self.qemu_sysroot and os.path.isdir("/usr/riscv64-linux-gnu"):
                 object.__setattr__(self, "qemu_sysroot", "/usr/riscv64-linux-gnu")
+            object.__setattr__(self, "binary_ext", "cpuelf")
 
     def hash(self):
         key = "_".join([f"{name}-{val}" for name, val in self.__dict__.items()])
@@ -1172,10 +1276,13 @@ class AscendBackend(BaseBackend):
                 "kernel_name": metadata.name.split()[0],
                 "hash": metadata.hash,
                 "debug": metadata.debug,
+                "signature": metadata.signature,
+                "binary_ext": metadata.binary_ext,
                 "target_triple": metadata.target_triple,
                 "target_cpu": metadata.target_cpu,
                 "target_features": metadata.target_features,
                 "target_abi": metadata.target_abi,
+                "target_data_layout": metadata.target_data_layout,
                 "target_sysroot": metadata.target_sysroot,
                 "qemu_executable": metadata.qemu_executable,
                 "qemu_cpu": metadata.qemu_cpu,
@@ -1243,20 +1350,34 @@ class AscendBackend(BaseBackend):
                 )
         else:
             stages["ttir"] = lambda src, metadata: make_ttir(src, metadata, options)
+            stages["hivm"] = lambda src, metadata: ttir_to_hivm(
+                src, metadata, options
+            )
             if options.stop_after_hivm:
-                stages["hivm"] = lambda src, metadata: ttir_to_hivm(
+                return
+            if _is_riscv_target(options):
+                stages["llvmmlir"] = lambda src, metadata: hivm_to_llvmmlir(
                     src, metadata, options
                 )
-                return
-            stages["ttadapter"] = lambda src, metadata: ttir_to_linalg(
-                src, metadata, options
-            )
-            stages["llir"] = lambda src, metadata: linalg_to_llir(
-                src, metadata, options
-            )
-            stages["cpuasm"] = lambda src, metadata: llir_to_cpuasm(
-                src, metadata, options
-            )
+                stages["llir"] = lambda src, metadata: llvmmlir_to_llir(
+                    src, metadata, options
+                )
+                stages["cpuasm"] = lambda src, metadata: llir_to_cpuasm(
+                    src, metadata, options
+                )
+                stages["cpuelf"] = lambda src, metadata: cpuasm_to_cpuelf(
+                    src, metadata, options
+                )
+            else:
+                stages["ttadapter"] = lambda src, metadata: ttir_to_linalg(
+                    src, metadata, options
+                )
+                stages["llir"] = lambda src, metadata: linalg_to_llir(
+                    src, metadata, options
+                )
+                stages["cpuasm"] = lambda src, metadata: llir_to_cpuasm(
+                    src, metadata, options
+                )
 
     @functools.lru_cache()
     def hash(self):

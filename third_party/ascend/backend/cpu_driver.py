@@ -231,11 +231,13 @@ static void *alloc_rw_buffer(ulong size) {{
 }}
 
 static void *load_arg_buffer(const char *path, ulong size) {{
+  if (size == 0)
+    return (void *)0;
   void *buf = alloc_rw_buffer(size);
   s64 fd = sys_openat(-100, path, 0, 0);
   if (fd < 0)
     sys_exit(3);
-  if (size > 0 && read_full(fd, buf, size) < 0)
+  if (read_full(fd, buf, size) < 0)
     sys_exit(4);
   sys_close(fd);
   return buf;
@@ -274,6 +276,27 @@ void _start(void) {{
   sys_exit(0);
 }}
 """
+
+
+def _get_runtime_artifact_dir(packed_metadata):
+    emit_artifacts_dir = packed_metadata.get("emit_artifacts_dir", "")
+    if not emit_artifacts_dir:
+        return None
+    artifact_dir = Path(emit_artifacts_dir) / packed_metadata["hash"]
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    return artifact_dir
+
+
+def _emit_runtime_artifact(packed_metadata, name: str, content, binary: bool):
+    artifact_dir = _get_runtime_artifact_dir(packed_metadata)
+    if artifact_dir is None:
+        return
+    out_path = artifact_dir / name
+    if binary:
+        out_path.write_bytes(content)
+    else:
+        out_path.write_text(content)
+
 
 # TODO: temporarily fake CPUUtils class
 class CPUUtils(object):
@@ -417,8 +440,24 @@ def _compile_riscv_guest_elf(asm_src: str, signature_items, packed_metadata):
             str(elf_path),
         ]
         subprocess.check_call(clang_cmd)
+        elf_bytes = elf_path.read_bytes()
+        _emit_runtime_artifact(packed_metadata, "kernel.elf", elf_bytes, binary=True)
+        objdump_path = _get_llvm_path("bin", "llvm-objdump")
+        if os.path.exists(objdump_path):
+            disasm = subprocess.check_output([objdump_path, "-d", str(elf_path)], text=True)
+            _emit_runtime_artifact(packed_metadata, "kernel.disasm", disasm, binary=False)
         with open(elf_path, "rb") as f:
             return cache.put(f.read(), filename, binary=True)
+
+
+def _materialize_prebuilt_elf(elf_bytes: bytes, packed_metadata):
+    cache = get_cache_manager(packed_metadata["hash"])
+    filename = f"{packed_metadata['kernel_name']}_prebuilt_riscv64_qemu.elf"
+    cache_path = cache.get_file(filename)
+    if cache_path is not None:
+        return cache_path
+    _emit_runtime_artifact(packed_metadata, "kernel.elf", elf_bytes, binary=True)
+    return cache.put(elf_bytes, filename, binary=True)
 
 
 def make_riscv_qemu_launcher(signature_items, kernel_name):
@@ -429,8 +468,11 @@ def make_riscv_qemu_launcher(signature_items, kernel_name):
         qemu_executable = packed_metadata.get("qemu_executable", "qemu-riscv64")
         qemu_sysroot = packed_metadata.get("qemu_sysroot", "")
         qemu_cpu = packed_metadata.get("qemu_cpu", "")
-        asm_src = _normalize_asm_source(cu_function)
-        elf_path = _compile_riscv_guest_elf(asm_src, signature_items, packed_metadata)
+        if isinstance(cu_function, bytes):
+            elf_path = _materialize_prebuilt_elf(cu_function, packed_metadata)
+        else:
+            asm_src = _normalize_asm_source(cu_function)
+            elf_path = _compile_riscv_guest_elf(asm_src, signature_items, packed_metadata)
 
         ptr_paths = []
         staged_tensors = []
@@ -441,11 +483,16 @@ def make_riscv_qemu_launcher(signature_items, kernel_name):
 
             for arg_index, ((_, ty), arg) in enumerate(zip(signature_items, args)):
                 if ty.startswith("*"):
+                    ptr_path = tmpdir / f"arg{arg_index}.bin"
+                    if arg is None:
+                        ptr_path.write_bytes(b"")
+                        ptr_paths.append(str(ptr_path))
+                        meta_words.extend([0, 0])
+                        continue
                     if not isinstance(arg, torch.Tensor):
                         raise TypeError(
                             f"RISCV CPU backend currently expects tensor arguments for pointer parameter {arg_index}"
                         )
-                    ptr_path = tmpdir / f"arg{arg_index}.bin"
                     host_tensor = _write_tensor_bytes(ptr_path, arg)
                     staged_tensors.append((arg, host_tensor, ptr_path))
                     ptr_paths.append(str(ptr_path))

@@ -261,6 +261,9 @@ def compile(src, target=None, options=None, _env_vars=None):
     metadata = {
         "hash": hash,
         "target": target,
+        "signature": src.signature,
+        "arg_names": getattr(getattr(src, "fn", None), "arg_names", []),
+        "constexprs": list(getattr(getattr(src, "fn", None), "constexprs", [])),
         **options.__dict__,
         **env_vars,
     }
@@ -377,6 +380,7 @@ class CompiledKernel:
         from collections import namedtuple
         metadata_path = next((Path(p) for c, p in metadata_group.items() if c.endswith(".json")))
         metadata = json.loads(metadata_path.read_text())
+        self.compile_only = bool(metadata.get("stop_after_hivm"))
         metadata['cluster_dims'] = tuple(metadata['cluster_dims'])
         # JSON serialization dumps the target as a dict. Restore it to a GPUTarget.
         target = metadata['target']
@@ -390,12 +394,14 @@ class CompiledKernel:
         self.name = self.metadata.name
         # stores the text of each level of IR that was generated during compilation
         asm_files = [Path(p) for c, p in metadata_group.items() if not c.endswith(".json")]
-        binary_ext = backend.binary_ext
+        binary_ext = metadata.get("binary_ext", backend.binary_ext)
         self.asm = AsmDict({
             file.suffix[1:]: file.read_bytes() if file.suffix[1:] == binary_ext else file.read_text()
             for file in asm_files
         })
-        self.kernel = self.asm[binary_ext]
+        self.kernel = self.asm.get(binary_ext)
+        if self.kernel is None and not self.compile_only:
+            raise KeyError(f"Missing required binary artifact '{binary_ext}' in compilation output")
         # binaries are lazily initialized
         # because it involves doing runtime things
         # (e.g., checking amount of shared memory on current device)
@@ -405,6 +411,10 @@ class CompiledKernel:
     def _init_handles(self):
         if self.module is not None:
             return
+        if self.compile_only:
+            raise RuntimeError(
+                "This kernel was compiled in artifact-only mode (stop_after_hivm=true) and is not executable."
+            )
         device = driver.active.get_current_device()
         # create launcher
         self.run = driver.active.launcher_cls(self.src, self.metadata)

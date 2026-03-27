@@ -182,6 +182,36 @@ def _get_bisheng_path() -> str:
     return bisheng_path
 
 
+def _get_bishengir_opt_path() -> str:
+    env_path = os.getenv("TRITON_BISHENGIR_OPT_PATH", "")
+    if env_path:
+        return env_path
+    opt_path = shutil.which("bishengir-opt")
+    if opt_path is not None:
+        return opt_path
+    workspace_root = Path(__file__).resolve().parents[4]
+    candidates = [
+        workspace_root / "build" / "ascendnpu-ir" / "bin" / "bishengir-opt",
+        workspace_root / "AscendNPU-IR" / "build" / "bin" / "bishengir-opt",
+        workspace_root / "AscendNPU-IR" / "build" / "ascendnpu-ir" / "bin" / "bishengir-opt",
+    ]
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    raise EnvironmentError("Couldn't find executable bishengir-opt or TRITON_BISHENGIR_OPT_PATH.")
+
+
+def _get_ascendnpu_ir_hivm_tool_path() -> str:
+    env_path = os.getenv("TRITON_HIVM_TO_LLVM_TOOL", "")
+    if env_path:
+        return env_path
+    workspace_root = Path(__file__).resolve().parents[4]
+    candidate = workspace_root / "AscendNPU-IR" / "tools" / "hivm_to_llvm.py"
+    if candidate.is_file():
+        return str(candidate)
+    raise EnvironmentError("Couldn't find AscendNPU-IR HIVM lowering tool script.")
+
+
 def _is_valid_bishengir_path(path: str) -> bool:
     if not path or not isinstance(path, str):
         return False
