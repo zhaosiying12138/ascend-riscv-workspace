@@ -45,6 +45,10 @@ apply_patches() {
   for (( i=0; i<${#SUBMODULES[@]}; i++ )); do
     # get folder name
     folder_name=${SUBMODULES[i]}
+    if [[ "$folder_name" == "torch-mlir" && "${BISHENGIR_SKIP_TORCH_MLIR_PATCHES:-0}" == "1" ]]; then
+      echo "Skipping patches for torch-mlir"
+      continue
+    fi
     cd $THIRD_PARTY_FOLDER/$folder_name
     echo "Applying patches for $submodule_url"
     for patch_file in $PATCH_FOLDER/$folder_name/*.patch; do
@@ -59,6 +63,10 @@ clean_up_patches() {
   for (( i=0; i<${#SUBMODULES[@]}; i++ )); do
     # get folder name
     folder_name=${SUBMODULES[i]}
+    if [[ "$folder_name" == "torch-mlir" && "${BISHENGIR_SKIP_TORCH_MLIR_PATCHES:-0}" == "1" ]]; then
+      echo "Skipping clean-up for torch-mlir"
+      continue
+    fi
     echo "Resetting" ${folder_name} "submodule patches."
     echo "[Warning] This will also reset changes you made to the submodule!"
     cd $THIRD_PARTY_FOLDER/$folder_name

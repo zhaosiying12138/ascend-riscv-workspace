@@ -624,6 +624,9 @@ main() {
         export PATCH_CMD="gpatch"
         echo "Using gpatch for patching"
       fi
+      if [[ "${BUILD_TORCH_MLIR}" != "ON" ]]; then
+        export BISHENGIR_SKIP_TORCH_MLIR_PATCHES=1
+      fi
       # Invoke in subshell so apply_patches.sh does not receive build.sh arguments
       bash "${SCRIPT_ROOT}/apply_patches.sh"
     else
