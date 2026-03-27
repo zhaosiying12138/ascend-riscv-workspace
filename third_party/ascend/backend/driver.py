@@ -31,6 +31,7 @@ import hashlib
 from triton.runtime.cache import get_cache_manager, get_dump_manager, default_cache_dir
 from triton.backends.driver import DriverBase
 from triton.backends.compiler import GPUTarget
+from triton.backends.ascend.cpu_driver import CPUDriver
 from triton.backends.ascend.utils import (
     _precompile_npu_hash,
     _precompile_npu_ext,
@@ -156,12 +157,22 @@ class NPULauncher(object):
 
 class NPUDriver(DriverBase):
     def __init__(self):
+        self.cpu_mode = bool(os.getenv("TRITON_CPU_BACKEND_ARCH"))
+        if self.cpu_mode:
+            self.delegate = CPUDriver()
+            self.utils = self.delegate.utils
+            self.launcher_cls = self.delegate.launcher_cls
+            super().__init__()
+            return
+        self.delegate = None
         self.utils = NPUUtils()
         self.launcher_cls = NPULauncher
         super().__init__()
 
     @classmethod
     def is_active(cls):
+        if os.getenv("TRITON_CPU_BACKEND_ARCH"):
+            return True
         def test_npucompiler():
             from triton.backends.ascend.utils import _get_bisheng_path
             npucompiler = _get_bisheng_path()
@@ -177,6 +188,8 @@ class NPUDriver(DriverBase):
             return False
 
     def get_current_target(self):
+        if self.cpu_mode:
+            return self.delegate.get_current_target()
         backend = "npu"
         env_target = get_ascend_arch_from_env()
         if env_target:
@@ -190,30 +203,42 @@ class NPUDriver(DriverBase):
         """
         Get current device
         """
+        if self.cpu_mode:
+            return self.delegate.get_current_device()
         return get_backend_func("get_current_device")
 
     def set_current_device(self, device):
         """
         Set current device as the given device
         """
+        if self.cpu_mode:
+            return self.delegate.set_current_device(device)
         return get_backend_func("set_current_device", device)
 
     def get_current_stream(self, device: Optional[int] = None) -> int:
         """
         Get stream for current device
         """
+        if self.cpu_mode:
+            return self.delegate.get_current_stream(device)
         # According to torch_npu, the content of a torch.npu.Stream is essentilly an rtStream_t
         # TODO: use CANN API instead of torchnpu
         return get_backend_func("get_current_stream", device)
 
     def get_benchmarker(self):
+        if self.cpu_mode:
+            return self.delegate.get_benchmarker()
         from triton.testing import do_bench
         return do_bench
 
     def get_device_interface(self):
+        if self.cpu_mode:
+            return self.delegate.get_device_interface()
         return get_backend_func("get_device_interface")
 
     def get_empty_cache_for_benchmark(self):
+        if self.cpu_mode:
+            return self.delegate.get_empty_cache_for_benchmark()
         cache_size = 192 * 1024 * 1024
         return get_backend_func("get_empty_tensor", cache_size // 4)
 

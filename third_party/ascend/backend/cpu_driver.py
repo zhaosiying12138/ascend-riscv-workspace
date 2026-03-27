@@ -25,6 +25,7 @@ import os
 import sysconfig
 import subprocess
 import importlib
+import torch
 from triton.backends.ascend.utils import _get_llvm_path
 from triton.backends.compiler import GPUTarget
 
@@ -66,6 +67,10 @@ class CPUDriver:
         self.launcher_cls = CPULauncher
         super().__init__()
 
+    @classmethod
+    def is_active(cls):
+        return bool(os.getenv("TRITON_CPU_BACKEND_ARCH"))
+
     def get_current_target(self):
         arch = os.getenv("TRITON_CPU_BACKEND_ARCH", "host")
         return GPUTarget("cpu", arch, 0)
@@ -90,6 +95,16 @@ class CPUDriver:
         """
         # TODO: dummy stream api for cpu backend.
         return 0
+
+    def get_benchmarker(self):
+        from triton.testing import do_bench
+        return do_bench
+
+    def get_device_interface(self):
+        return None
+
+    def get_empty_cache_for_benchmark(self):
+        return torch.empty(1, dtype=torch.int8, device="cpu")
 
 # the template is from triton-adapter HEAD. Wrapping the generated kernel assembly into a python module
 def generate_cpu_wrapper_src(constants, signature, kernel_name):
