@@ -69,6 +69,66 @@ def min_dot_size(target: GPUTarget):
     return lambda lhsType, rhsType: (1, 1, 1)
 
 
+DEFAULT_RISCV_TARGET_TRIPLE = "riscv64-unknown-linux-gnu"
+DEFAULT_RISCV_TARGET_CPU = "generic-rv64"
+DEFAULT_RISCV_TARGET_FEATURES = "+m,+a,+f,+d,+c,+v,+zfh,+zvl128b"
+DEFAULT_RISCV_TARGET_ABI = "lp64d"
+
+
+def _get_cpu_target_options(opt):
+    target_triple = getattr(opt, "target_triple", "")
+    target_cpu = getattr(opt, "target_cpu", "")
+    target_features = getattr(opt, "target_features", "")
+    target_abi = getattr(opt, "target_abi", "")
+    target_sysroot = getattr(opt, "target_sysroot", "")
+    return {
+        "triple": target_triple,
+        "cpu": target_cpu,
+        "features": target_features,
+        "abi": target_abi,
+        "sysroot": target_sysroot,
+    }
+
+
+def _is_riscv_target(opt):
+    target = _get_cpu_target_options(opt)
+    return target["triple"].startswith("riscv64")
+
+
+def _llc_target_args(opt):
+    target = _get_cpu_target_options(opt)
+    args = []
+    if target["triple"]:
+        args += ["-mtriple", target["triple"]]
+    if target["cpu"]:
+        args += ["-mcpu", target["cpu"]]
+    if target["features"]:
+        args += [f"-mattr={target['features']}"]
+    if target["abi"]:
+        args += [f"-target-abi={target['abi']}"]
+    return args
+
+
+def _get_artifact_dir(metadata, opt):
+    emit_artifacts_dir = getattr(opt, "emit_artifacts_dir", "")
+    if not emit_artifacts_dir:
+        return None
+    artifact_dir = Path(emit_artifacts_dir) / metadata["hash"]
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    return artifact_dir
+
+
+def _emit_artifact(metadata, opt, name: str, content: Union[str, bytes]):
+    artifact_dir = _get_artifact_dir(metadata, opt)
+    if artifact_dir is None:
+        return
+    out_path = artifact_dir / name
+    if isinstance(content, bytes):
+        out_path.write_bytes(content)
+    else:
+        out_path.write_text(content)
+
+
 def make_ttir(mod, metadata, opt):
     if "hash" not in metadata:
         metadata["hash"] = hashlib.sha256(f"{mod}-{metadata}".encode()).hexdigest()
@@ -174,6 +234,7 @@ def linalg_to_llir(linalg: str, metadata, opt):
         llmlir_path = os.path.join(tmpdir, "kernel.llir.mlir")
         llir_path = os.path.join(tmpdir, "kernel.ll")
         Path(ttadapter_path).write_text(linalg)
+        _emit_artifact(metadata, opt, "kernel.ttadapter.mlir", linalg)
         mlir_opt_path = _get_mlir_path("bin", "mlir-opt")
         # TritonAdapter-MLIR to LLVM-MLIR
         subprocess.check_call(
@@ -213,6 +274,7 @@ def linalg_to_llir(linalg: str, metadata, opt):
             dump_manager.put(
                 Path(llmlir_path).read_text(), "kernel.llir.mlir", binary=False
             )
+        _emit_artifact(metadata, opt, "kernel.llir.mlir", Path(llmlir_path).read_text())
 
         # LLVM-MLIR to LLVM-IR
         mlir_translate_path = _get_mlir_path("bin", "mlir-translate")
@@ -222,6 +284,7 @@ def linalg_to_llir(linalg: str, metadata, opt):
         if opt.debug:
             dump_manager = get_dump_manager(metadata["hash"])
             dump_manager.put(Path(llir_path).read_text(), "kernel.ll", binary=False)
+        _emit_artifact(metadata, opt, "kernel.ll", Path(llir_path).read_text())
 
         return Path(llir_path).read_text()
 
@@ -239,21 +302,26 @@ def llir_to_cpuasm(llir: str, metadata, opt):
         src_path = os.path.join(tmpdir, "kernel.ll")
         linked_path = os.path.join(tmpdir, "kernel_linked.ll")
         dst_path = os.path.join(tmpdir, "kernel.s")
+        obj_path = os.path.join(tmpdir, "kernel.o")
 
         llir = downgrade_llir(llir)
         if opt.debug:
             dump_manager = get_dump_manager(metadata["hash"])
             dump_manager.put(llir, "kernel_downgrade.ll", binary=False)
+        _emit_artifact(metadata, opt, "kernel_downgrade.ll", llir)
 
         Path(src_path).write_text(llir)
 
         linker_path = _get_llvm_path("bin", "llvm-link")
-        libclc_path = _get_llvm_path("lib", "clc", "libspirv-aarch64--.bc")
+        if _is_riscv_target(opt):
+            link_inputs = [src_path]
+        else:
+            libclc_path = _get_llvm_path("lib", "clc", "libspirv-aarch64--.bc")
+            link_inputs = [src_path, libclc_path]
         subprocess.check_call(
             [
                 linker_path,
-                src_path,
-                libclc_path,
+                *link_inputs,
                 "--only-needed",
                 "-S",
                 "-o",
@@ -265,12 +333,18 @@ def llir_to_cpuasm(llir: str, metadata, opt):
             dump_manager.put(
                 Path(linked_path).read_text(), "kernel_linked.ll", binary=False
             )
+        _emit_artifact(metadata, opt, "kernel_linked.ll", Path(linked_path).read_text())
 
         llc_path = _get_llvm_path("bin", "llc")
-        subprocess.check_call([llc_path, linked_path, "-o", dst_path])
+        llc_args = _llc_target_args(opt)
+        if _is_riscv_target(opt):
+            subprocess.check_call([llc_path, *llc_args, "-filetype=obj", linked_path, "-o", obj_path])
+            _emit_artifact(metadata, opt, "kernel.o", Path(obj_path).read_bytes())
+        subprocess.check_call([llc_path, *llc_args, linked_path, "-o", dst_path])
         if opt.debug:
             dump_manager = get_dump_manager(metadata["hash"])
             dump_manager.put(Path(dst_path).read_text(), "kernel.s", binary=False)
+        _emit_artifact(metadata, opt, "kernel.s", Path(dst_path).read_text())
 
         # Actually it's text-format assembly.  Use read_text().
         return Path(dst_path).read_text()
@@ -922,6 +996,17 @@ class CPUOptions:
     debug: bool = False
     llvm_version: int = 15
     kernel_name: str = "triton_"
+    target_triple: str = ""
+    target_cpu: str = ""
+    target_features: str = ""
+    target_abi: str = ""
+    target_sysroot: str = ""
+    qemu_executable: str = "qemu-riscv64"
+    qemu_cpu: str = ""
+    qemu_sysroot: str = ""
+    emit_artifacts_dir: str = ""
+    stop_after_hivm: bool = False
+    rvv_opt_level: str = ""
 
     cluster_dims: tuple = (1, 1, 1)
     num_warps: int = -1
@@ -935,6 +1020,22 @@ class CPUOptions:
     allow_fp8e4nv: bool = False
     max_num_imprecise_acc_default: int = 0
     extern_libs: dict = None
+
+    def __post_init__(self):
+        backend_arch = os.getenv("TRITON_CPU_BACKEND_ARCH", "")
+        if backend_arch.startswith("riscv64"):
+            if not self.target_triple:
+                object.__setattr__(self, "target_triple", DEFAULT_RISCV_TARGET_TRIPLE)
+            if not self.target_cpu:
+                object.__setattr__(self, "target_cpu", DEFAULT_RISCV_TARGET_CPU)
+            if not self.target_features:
+                object.__setattr__(self, "target_features", DEFAULT_RISCV_TARGET_FEATURES)
+            if not self.target_abi:
+                object.__setattr__(self, "target_abi", DEFAULT_RISCV_TARGET_ABI)
+            if not self.target_sysroot and os.path.isdir("/usr/riscv64-linux-gnu"):
+                object.__setattr__(self, "target_sysroot", "/usr/riscv64-linux-gnu")
+            if not self.qemu_sysroot and os.path.isdir("/usr/riscv64-linux-gnu"):
+                object.__setattr__(self, "qemu_sysroot", "/usr/riscv64-linux-gnu")
 
     def hash(self):
         key = "_".join([f"{name}-{val}" for name, val in self.__dict__.items()])

@@ -26,6 +26,7 @@ import sysconfig
 import subprocess
 import importlib
 from triton.backends.ascend.utils import _get_llvm_path
+from triton.backends.compiler import GPUTarget
 
 # TODO: temporarily fake CPUUtils class
 class CPUUtils(object):
@@ -66,8 +67,8 @@ class CPUDriver:
         super().__init__()
 
     def get_current_target(self):
-        # TODO: do we rely on CPU arch?
-        return ("cpu", "arm-64")
+        arch = os.getenv("TRITON_CPU_BACKEND_ARCH", "host")
+        return GPUTarget("cpu", arch, 0)
 
     def get_current_device(self):
         """
