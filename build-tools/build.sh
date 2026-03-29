@@ -113,6 +113,18 @@ CMAKE_OPTIONS=""
 INSTALL_PREFIX=""
 BUILD_BISHENGIR_A5="OFF"
 
+resolve_llvm_source_dir() {
+  if [[ "${LLVM_SOURCE_DIR}" != "${THIRD_PARTY_FOLDER}/llvm-project" ]]; then
+    return
+  fi
+  if [[ "${LLVM_BUILD_TARGETS}" == *"RISCV"* ]] && [[ -x "${SCRIPT_ROOT}/prepare_llvm20_source.sh" ]]; then
+    local prepared_dir=""
+    if prepared_dir="$("${SCRIPT_ROOT}/prepare_llvm20_source.sh" 2>/dev/null)" && [[ -d "${prepared_dir}/.git" ]]; then
+      LLVM_SOURCE_DIR="${prepared_dir}"
+    fi
+  fi
+}
+
 # Thread count: 3/4 of CPU cores (fallback to 1 if detection fails)
 if [[ "$OS_TYPE" == "Darwin" ]]; then
   NCPU=$(sysctl -n hw.ncpu 2>/dev/null) || NCPU=1
@@ -616,6 +628,7 @@ main() {
   echo "C compiler: $C_COMPILER | CXX compiler: $CXX_COMPILER"
 
   check_dependencies
+  resolve_llvm_source_dir
 
   if [[ -n "$APPLY_PATCHES" ]]; then
     echo "Applying patches..."

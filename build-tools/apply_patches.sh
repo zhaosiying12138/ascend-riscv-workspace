@@ -19,6 +19,7 @@ set -e
 GIT_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
 THIRD_PARTY_FOLDER=$GIT_ROOT/third-party
 readonly PATCH_FOLDER=$GIT_ROOT/build-tools/patches
+readonly PREPARE_LLVM20_SCRIPT=$GIT_ROOT/build-tools/prepare_llvm20_source.sh
 readonly OPTION="${1:-}"
 
 # will be inside third-party folder with basename as the submodule folder name
@@ -32,6 +33,8 @@ readonly SUBMODULE_INCLUDES=(
   "--include=mlir/* --include=llvm/*"
 )
 
+LLVM_PATCH_ROOT=""
+
 usage_and_exit() {
   echo "Usage:"
   echo "  apply_patches.sh [--clean-up]"
@@ -42,7 +45,7 @@ usage_and_exit() {
 llvm_patch_already_present() {
   local patch_name
   patch_name="$(basename "$1")"
-  local llvm_root="$THIRD_PARTY_FOLDER/llvm-project"
+  local llvm_root="${2:-$THIRD_PARTY_FOLDER/llvm-project}"
   case "$patch_name" in
     0002-*)
       grep -q 'onDemandBarePtrCallConv = false;' \
@@ -78,8 +81,35 @@ llvm_patch_already_present() {
   esac
 }
 
+resolve_patch_target_dir() {
+  local folder_name="$1"
+  local patch_target=""
+
+  if [[ "$folder_name" != "llvm-project" ]]; then
+    printf '%s\n' "$THIRD_PARTY_FOLDER/$folder_name"
+    return 0
+  fi
+
+  if [[ -n "$LLVM_PATCH_ROOT" ]]; then
+    printf '%s\n' "$LLVM_PATCH_ROOT"
+    return 0
+  fi
+
+  if [[ -x "$PREPARE_LLVM20_SCRIPT" ]]; then
+    if patch_target="$("$PREPARE_LLVM20_SCRIPT" 2>/dev/null)" && [[ -d "$patch_target/.git" ]]; then
+      LLVM_PATCH_ROOT="$patch_target"
+      printf '%s\n' "$LLVM_PATCH_ROOT"
+      return 0
+    fi
+  fi
+
+  LLVM_PATCH_ROOT="$THIRD_PARTY_FOLDER/llvm-project"
+  printf '%s\n' "$LLVM_PATCH_ROOT"
+}
+
 apply_single_patch() {
   local patch_file="$1"
+  local patch_target="$2"
   if [[ ! -s "$patch_file" ]]; then
     echo "Skipping empty LLVM patch: $(basename "$patch_file")"
     return 0
@@ -92,7 +122,7 @@ apply_single_patch() {
     echo "Skipping reverse-applicable LLVM patch: $(basename "$patch_file")"
     return 0
   fi
-  if llvm_patch_already_present "$patch_file"; then
+  if llvm_patch_already_present "$patch_file" "$patch_target"; then
     echo "Skipping already-present LLVM patch: $(basename "$patch_file")"
     return 0
   fi
@@ -109,10 +139,11 @@ apply_patches() {
       echo "Skipping patches for torch-mlir"
       continue
     fi
-    cd $THIRD_PARTY_FOLDER/$folder_name
+    patch_target="$(resolve_patch_target_dir "$folder_name")"
+    cd "$patch_target"
     echo "Applying patches for $submodule_url"
     for patch_file in $PATCH_FOLDER/$folder_name/*.patch; do
-      apply_single_patch "$patch_file"
+      apply_single_patch "$patch_file" "$patch_target"
     done
   done
   echo "Finished applying patches"
@@ -129,7 +160,8 @@ clean_up_patches() {
     fi
     echo "Resetting" ${folder_name} "submodule patches."
     echo "[Warning] This will also reset changes you made to the submodule!"
-    cd $THIRD_PARTY_FOLDER/$folder_name
+    patch_target="$(resolve_patch_target_dir "$folder_name")"
+    cd "$patch_target"
     git reset --hard HEAD
     git clean -df
   done

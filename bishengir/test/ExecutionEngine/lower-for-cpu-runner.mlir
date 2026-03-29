@@ -1,5 +1,6 @@
 // REQUIRES: execution-engine
 // RUN: bishengir-opt --lower-for-cpu-runner-pipeline=wrapper-name=wrapper %s | FileCheck %s
+// RUN: bishengir-opt --lower-for-cpu-runner-pipeline='wrapper-name=wrapper target-triple=riscv64-unknown-linux-gnu data-layout=e-m:e-p:64:64-i64:64-i128:128-n32:64-S128 target-cpu=generic-rv64 target-features=+m,+a,+f,+d,+c,+v,+zfh,+zvl128b target-abi=lp64d' %s | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=CHECK-RISCV-LLVMIR
 
 module {
     func.func @kernel(%arg0: tensor<?x5xf16>, %arg1: tensor<?x5xf16>) -> (tensor<5xf16>, tensor<5xf16>, tensor<5xf16>) attributes {hacc.function_kind = #hacc.function_kind<HOST>, hacc.host_func_type = #hacc.host_func_type<host_entry>} {
@@ -18,3 +19,7 @@ module {
 // CHECK-LABEL:   llvm.func @kernel
 
 // CHECK-LABEL:   llvm.func @wrapper
+
+// CHECK-RISCV-LLVMIR: target triple = "riscv64-unknown-linux-gnu"
+// CHECK-RISCV-LLVMIR: attributes #[[ATTR:[0-9]+]] = { {{.*}}"target-abi"="lp64d"{{.*}}"target-cpu"="generic-rv64"{{.*}}"target-features"="+m,+a,+f,+d,+c,+v,+zfh,+zvl128b"{{.*}} }
+// CHECK-RISCV-LLVMIR: define{{.*}}@kernel{{.*}} #[[ATTR]]

@@ -6,6 +6,7 @@ build*/
 .vscode/
 .idea/
 .cache/
+.deps/
 
 # Merge / patch artifacts
 *.orig

@@ -26,7 +26,9 @@
 #include "mlir/Dialect/Bufferization/Transforms/Passes.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/Passes.h"
+#include "mlir/Dialect/LLVMIR/LLVMAttrs.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/LLVMIR/LLVMOps.h"
 #include "mlir/Dialect/MemRef/Transforms/Passes.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/Passes.h"
@@ -53,6 +55,7 @@ public:
 
   void runOnOperation() override {
     ModuleOp module = getOperation();
+    Builder builder(module.getContext());
     if (!targetTriple.empty()) {
       module->setAttr(LLVM::LLVMDialect::getTargetTripleAttrName(),
                       StringAttr::get(module.getContext(), targetTriple));
@@ -61,18 +64,35 @@ public:
       module->setAttr(LLVM::LLVMDialect::getDataLayoutAttrName(),
                       StringAttr::get(module.getContext(), dataLayout));
     }
-    if (!targetCPU.empty()) {
-      module->setAttr("riscv.target_cpu",
-                      StringAttr::get(module.getContext(), targetCPU));
-    }
-    if (!targetFeatures.empty()) {
-      module->setAttr("riscv.target_features",
-                      StringAttr::get(module.getContext(), targetFeatures));
-    }
-    if (!targetABI.empty()) {
-      module->setAttr("riscv.target_abi",
-                      StringAttr::get(module.getContext(), targetABI));
-    }
+    module.walk([&](LLVM::LLVMFuncOp funcOp) {
+      if (!targetCPU.empty())
+        funcOp.setTargetCpu(targetCPU);
+      if (!targetFeatures.empty())
+        funcOp.setTargetFeaturesAttr(
+            LLVM::TargetFeaturesAttr::get(module.getContext(), targetFeatures));
+      if (!targetABI.empty()) {
+        SmallVector<Attribute> passthroughAttrs;
+        if (auto passthrough = funcOp.getPassthroughAttr()) {
+          for (Attribute attr : passthrough) {
+            auto arrayAttr = dyn_cast<ArrayAttr>(attr);
+            if (!arrayAttr || arrayAttr.size() != 2) {
+              passthroughAttrs.push_back(attr);
+              continue;
+            }
+            auto keyAttr = dyn_cast<StringAttr>(arrayAttr[0]);
+            if (keyAttr && keyAttr.getValue() == "target-abi")
+              continue;
+            passthroughAttrs.push_back(attr);
+          }
+        }
+        passthroughAttrs.push_back(ArrayAttr::get(
+            module.getContext(),
+            {builder.getStringAttr("target-abi"),
+             builder.getStringAttr(targetABI)}));
+        funcOp.setPassthroughAttr(
+            ArrayAttr::get(module.getContext(), passthroughAttrs));
+      }
+    });
   }
 
 private:
