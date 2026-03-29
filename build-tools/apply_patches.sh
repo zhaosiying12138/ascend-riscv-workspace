@@ -75,6 +75,16 @@ llvm_patch_already_present() {
       grep -q 'fuse_static_pad_tensor_3_4' \
         "$llvm_root/mlir/test/Dialect/Tensor/tiling.mlir"
       ;;
+    0040-*)
+      grep -q 'bool foldRankReducingSlices = true;' \
+        "$llvm_root/mlir/include/mlir/Dialect/Linalg/Transforms/Transforms.h" && \
+      grep -q 'struct BubbleUpExtractSliceOptions' \
+        "$llvm_root/mlir/include/mlir/Dialect/Linalg/Transforms/Transforms.h" && \
+      grep -q 'bool isOffsetBytesAligned(ExtractSliceOp op, int64_t bytesToAlign);' \
+        "$llvm_root/mlir/include/mlir/Dialect/Tensor/Utils/Utils.h" && \
+      grep -q 'bool mlir::tensor::isOffsetBytesAligned' \
+        "$llvm_root/mlir/lib/Dialect/Tensor/Utils/Utils.cpp"
+      ;;
     0044-*|0045-*|0046-*|0047-*|0048-*)
       grep -Fq 'if (srcShape[idx - 1] == 1)' \
         "$llvm_root/mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp" && \
