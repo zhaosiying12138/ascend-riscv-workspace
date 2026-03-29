@@ -17,19 +17,19 @@ mkdir -p "$(dirname "$LLVM20_DIR")"
 
 if [[ ! -d "$LLVM20_DIR/.git" ]]; then
   if [[ -d "$LLVM20_LOCAL_MIRROR/.git" ]]; then
-    git clone --local "$LLVM20_LOCAL_MIRROR" "$LLVM20_DIR"
-    git -C "$LLVM20_DIR" checkout "$LLVM20_BRANCH"
+    git clone --quiet --local "$LLVM20_LOCAL_MIRROR" "$LLVM20_DIR" >/dev/null 2>&1
+    git -C "$LLVM20_DIR" checkout --quiet "$LLVM20_BRANCH" >/dev/null 2>&1
   else
-    git clone --branch "$LLVM20_BRANCH" --depth 1 "$LLVM20_REMOTE" "$LLVM20_DIR"
+    git clone --quiet --branch "$LLVM20_BRANCH" --depth 1 "$LLVM20_REMOTE" "$LLVM20_DIR" >/dev/null 2>&1
   fi
 else
   if [[ -d "$LLVM20_LOCAL_MIRROR/.git" ]]; then
     git -C "$LLVM20_DIR" remote set-url origin "$LLVM20_LOCAL_MIRROR"
   fi
-  git -C "$LLVM20_DIR" fetch --depth 1 origin "$LLVM20_BRANCH"
-  git -C "$LLVM20_DIR" checkout -B "$LLVM20_BRANCH" "origin/$LLVM20_BRANCH"
-  git -C "$LLVM20_DIR" reset --hard "origin/$LLVM20_BRANCH"
-  git -C "$LLVM20_DIR" clean -fd
+  git -C "$LLVM20_DIR" fetch --quiet --depth 1 origin "$LLVM20_BRANCH" >/dev/null 2>&1
+  git -C "$LLVM20_DIR" checkout --quiet -B "$LLVM20_BRANCH" "origin/$LLVM20_BRANCH" >/dev/null 2>&1
+  git -C "$LLVM20_DIR" reset --hard "origin/$LLVM20_BRANCH" >/dev/null 2>&1
+  git -C "$LLVM20_DIR" clean -fd >/dev/null 2>&1
 fi
 
 printf '%s\n' "$LLVM20_DIR"
