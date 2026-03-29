@@ -75,6 +75,14 @@ llvm_patch_already_present() {
       grep -q 'fuse_static_pad_tensor_3_4' \
         "$llvm_root/mlir/test/Dialect/Tensor/tiling.mlir"
       ;;
+    0044-*|0045-*|0046-*|0047-*|0048-*)
+      grep -Fq 'if (srcShape[idx - 1] == 1)' \
+        "$llvm_root/mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp" && \
+      grep -Fq 'memref<1x1x1024xi8, strided<[40960, 4096, 1], offset: 0>>' \
+        "$llvm_root/mlir/test/Dialect/MemRef/ops.mlir" && \
+      grep -Fq 'memref<24x1x1x1024xi8, strided<[40960, 40960, 4096, 1], offset: 0>>' \
+        "$llvm_root/mlir/test/Dialect/MemRef/ops.mlir"
+      ;;
     *)
       return 1
       ;;
