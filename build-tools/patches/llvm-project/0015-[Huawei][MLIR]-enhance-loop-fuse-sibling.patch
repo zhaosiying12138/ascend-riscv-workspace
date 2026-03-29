@@ -1,5 +1,5 @@
 diff --git a/mlir/lib/Dialect/SCF/TransformOps/SCFTransformOps.cpp b/mlir/lib/Dialect/SCF/TransformOps/SCFTransformOps.cpp
-index 551411bb1..fa5e568e3 100644
+index c4a55c302d..2402437c50 100644
 --- a/mlir/lib/Dialect/SCF/TransformOps/SCFTransformOps.cpp
 +++ b/mlir/lib/Dialect/SCF/TransformOps/SCFTransformOps.cpp
 @@ -8,6 +8,7 @@
@@ -76,18 +76,19 @@ index 551411bb1..fa5e568e3 100644
      // Check if operands of `target` are dominated by `source`.
      for (Value operand : target->getOperands()) {
 diff --git a/mlir/lib/Dialect/SCF/Utils/Utils.cpp b/mlir/lib/Dialect/SCF/Utils/Utils.cpp
-index fa82bcb81..fad124b74 100644
+index c0ee9d2afe..b5cabf7218 100644
 --- a/mlir/lib/Dialect/SCF/Utils/Utils.cpp
 +++ b/mlir/lib/Dialect/SCF/Utils/Utils.cpp
-@@ -13,6 +13,7 @@
+@@ -12,6 +12,8 @@
+ 
  #include "mlir/Dialect/SCF/Utils/Utils.h"
  #include "mlir/Analysis/SliceAnalysis.h"
- #include "mlir/Dialect/Affine/IR/AffineOps.h"
++#include "mlir/Dialect/Affine/IR/AffineOps.h"
 +#include "mlir/Config/mlir-config.h"
  #include "mlir/Dialect/Arith/IR/Arith.h"
  #include "mlir/Dialect/Arith/Utils/Utils.h"
  #include "mlir/Dialect/Func/IR/FuncOps.h"
-@@ -31,6 +32,10 @@
+@@ -30,6 +32,10 @@
  #include "llvm/Support/MathExtras.h"
  #include <cstdint>
  
@@ -98,7 +99,7 @@ index fa82bcb81..fad124b74 100644
  using namespace mlir;
  
  #define DEBUG_TYPE "scf-utils"
-@@ -989,6 +994,12 @@ LogicalResult mlir::coalescePerfectlyNestedSCFForLoops(scf::ForOp op) {
+@@ -889,6 +895,12 @@ LogicalResult mlir::coalescePerfectlyNestedSCFForLoops(scf::ForOp op) {
    SmallVector<scf::ForOp> loops;
    getPerfectlyNestedLoops(loops, op);
  
@@ -111,7 +112,7 @@ index fa82bcb81..fad124b74 100644
    // Look for a band of loops that can be coalesced, i.e. perfectly nested
    // loops with bounds defined above some loop.
  
-@@ -1362,6 +1373,69 @@ TileLoops mlir::extractFixedOuterLoops(scf::ForOp rootForOp,
+@@ -1262,6 +1274,69 @@ TileLoops mlir::extractFixedOuterLoops(scf::ForOp rootForOp,
    return tileLoops;
  }
  
@@ -181,7 +182,7 @@ index fa82bcb81..fad124b74 100644
  scf::ForallOp mlir::fuseIndependentSiblingForallLoops(scf::ForallOp target,
                                                        scf::ForallOp source,
                                                        RewriterBase &rewriter) {
-@@ -1373,12 +1447,23 @@ scf::ForallOp mlir::fuseIndependentSiblingForallLoops(scf::ForallOp target,
+@@ -1273,12 +1348,23 @@ scf::ForallOp mlir::fuseIndependentSiblingForallLoops(scf::ForallOp target,
    llvm::append_range(fusedOuts, target.getOutputs());
    llvm::append_range(fusedOuts, source.getOutputs());
  
@@ -206,7 +207,7 @@ index fa82bcb81..fad124b74 100644
    // Map control operands.
    IRMapping mapping;
    mapping.map(target.getInductionVars(), fusedLoop.getInductionVars());
-@@ -1407,6 +1492,17 @@ scf::ForallOp mlir::fuseIndependentSiblingForallLoops(scf::ForallOp target,
+@@ -1307,6 +1393,17 @@ scf::ForallOp mlir::fuseIndependentSiblingForallLoops(scf::ForallOp target,
    for (Operation &op : sourceTerm.getYieldingOps())
      rewriter.clone(op, mapping);
  
@@ -224,7 +225,7 @@ index fa82bcb81..fad124b74 100644
    // Replace old loops by substituting their uses by results of the fused loop.
    rewriter.replaceOp(target, fusedLoop.getResults().take_front(numTargetOuts));
    rewriter.replaceOp(source, fusedLoop.getResults().take_back(numSourceOuts));
-@@ -1425,13 +1521,24 @@ scf::ForOp mlir::fuseIndependentSiblingForLoops(scf::ForOp target,
+@@ -1325,13 +1422,24 @@ scf::ForOp mlir::fuseIndependentSiblingForLoops(scf::ForOp target,
    llvm::append_range(fusedInitArgs, target.getInitArgs());
    llvm::append_range(fusedInitArgs, source.getInitArgs());
  
@@ -250,7 +251,7 @@ index fa82bcb81..fad124b74 100644
    // Map original induction variables and operands to those of the fused loop.
    IRMapping mapping;
    mapping.map(target.getInductionVar(), fusedLoop.getInductionVar());
-@@ -1457,6 +1564,17 @@ scf::ForOp mlir::fuseIndependentSiblingForLoops(scf::ForOp target,
+@@ -1357,6 +1465,17 @@ scf::ForOp mlir::fuseIndependentSiblingForLoops(scf::ForOp target,
    if (!yieldResults.empty())
      rewriter.create<scf::YieldOp>(source.getLoc(), yieldResults);
  
@@ -269,7 +270,7 @@ index fa82bcb81..fad124b74 100644
    rewriter.replaceOp(target, fusedLoop.getResults().take_front(numTargetOuts));
    rewriter.replaceOp(source, fusedLoop.getResults().take_back(numSourceOuts));
 diff --git a/mlir/test/Dialect/SCF/transform-loop-fuse-sibling.mlir b/mlir/test/Dialect/SCF/transform-loop-fuse-sibling.mlir
-index 54dd2bdf9..8d91fa77d 100644
+index 54dd2bdf95..8d91fa77d2 100644
 --- a/mlir/test/Dialect/SCF/transform-loop-fuse-sibling.mlir
 +++ b/mlir/test/Dialect/SCF/transform-loop-fuse-sibling.mlir
 @@ -1,6 +1,8 @@
