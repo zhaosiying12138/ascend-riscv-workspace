@@ -117,7 +117,7 @@ resolve_llvm_source_dir() {
   if [[ "${LLVM_SOURCE_DIR}" != "${THIRD_PARTY_FOLDER}/llvm-project" ]]; then
     return
   fi
-  if [[ "${LLVM_BUILD_TARGETS}" == *"RISCV"* ]] && [[ -x "${SCRIPT_ROOT}/prepare_llvm20_source.sh" ]]; then
+  if [[ -x "${SCRIPT_ROOT}/prepare_llvm20_source.sh" ]]; then
     local prepared_dir=""
     if prepared_dir="$("${SCRIPT_ROOT}/prepare_llvm20_source.sh" 2>/dev/null)" && [[ -d "${prepared_dir}/.git" ]]; then
       LLVM_SOURCE_DIR="${prepared_dir}"
