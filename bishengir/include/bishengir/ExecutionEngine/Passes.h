@@ -69,6 +69,21 @@ struct CPURunnerPipelineOptions
       *this, "data-layout",
       ::llvm::cl::desc("LLVM data layout attached to the final module."),
       ::llvm::cl::init("")};
+
+  PassOptions::Option<std::string> targetCPU{
+      *this, "target-cpu",
+      ::llvm::cl::desc("Target CPU attached to the final LLVM module."),
+      ::llvm::cl::init("")};
+
+  PassOptions::Option<std::string> targetFeatures{
+      *this, "target-features",
+      ::llvm::cl::desc("Target feature string attached to the final LLVM module."),
+      ::llvm::cl::init("")};
+
+  PassOptions::Option<std::string> targetABI{
+      *this, "target-abi",
+      ::llvm::cl::desc("Target ABI attached to the final LLVM module."),
+      ::llvm::cl::init("")};
 };
 
 /// Create a pipeline to lower everything to be compatible with the CPU runner.

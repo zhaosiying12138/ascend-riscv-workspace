@@ -39,6 +39,66 @@ usage_and_exit() {
   exit 1
 }
 
+llvm_patch_already_present() {
+  local patch_name
+  patch_name="$(basename "$1")"
+  local llvm_root="$THIRD_PARTY_FOLDER/llvm-project"
+  case "$patch_name" in
+    0002-*)
+      grep -q 'onDemandBarePtrCallConv = false;' \
+        "$llvm_root/mlir/include/mlir/Conversion/LLVMCommon/LoweringOptions.h" && \
+      grep -q 'inputArgumentsShouldUseBarePtrCallConv' \
+        "$llvm_root/mlir/lib/Conversion/FuncToLLVM/FuncToLLVM.cpp"
+      ;;
+    0015-*)
+      grep -q 'isProducerConsumedImpl' \
+        "$llvm_root/mlir/lib/Dialect/SCF/TransformOps/SCFTransformOps.cpp" && \
+      grep -q 'adjustProducerLoopUsers' \
+        "$llvm_root/mlir/lib/Dialect/SCF/Utils/Utils.cpp"
+      ;;
+    0022-*)
+      grep -q 'for (func::ReturnOp returnOp : getReturnOps(funcOp))' \
+        "$llvm_root/mlir/lib/Dialect/Bufferization/Transforms/FuncBufferizableOpInterfaceImpl.cpp" && \
+      grep -q 'call_to_unknown_tensor_returning_func' \
+        "$llvm_root/mlir/test/Dialect/Bufferization/Transforms/one-shot-module-bufferize.mlir"
+      ;;
+    0026-*)
+      grep -q 'OpFoldResult newLength = min(sub(srcSize, newOffset), sub(length, newLow));' \
+        "$llvm_root/mlir/lib/Dialect/Tensor/IR/TensorTilingInterfaceImpl.cpp"
+      ;;
+    0031-*)
+      grep -q 'LogicalResult getIterationDomainTileFromResultTile(' \
+        "$llvm_root/mlir/lib/Dialect/Tensor/IR/TensorTilingInterfaceImpl.cpp" && \
+      grep -q 'fuse_static_pad_tensor_3_4' \
+        "$llvm_root/mlir/test/Dialect/Tensor/tiling.mlir"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+apply_single_patch() {
+  local patch_file="$1"
+  if [[ ! -s "$patch_file" ]]; then
+    echo "Skipping empty LLVM patch: $(basename "$patch_file")"
+    return 0
+  fi
+  if git apply --check "$patch_file" >/dev/null 2>&1; then
+    git apply "$patch_file"
+    return 0
+  fi
+  if git apply --reverse --check "$patch_file" >/dev/null 2>&1; then
+    echo "Skipping reverse-applicable LLVM patch: $(basename "$patch_file")"
+    return 0
+  fi
+  if llvm_patch_already_present "$patch_file"; then
+    echo "Skipping already-present LLVM patch: $(basename "$patch_file")"
+    return 0
+  fi
+  ${PATCH_CMD:-patch} -p1 --merge < "$patch_file"
+}
+
 apply_patches() {
   echo "Applying patches to submodules"
   cd $THIRD_PARTY_FOLDER
@@ -52,7 +112,7 @@ apply_patches() {
     cd $THIRD_PARTY_FOLDER/$folder_name
     echo "Applying patches for $submodule_url"
     for patch_file in $PATCH_FOLDER/$folder_name/*.patch; do
-      ${PATCH_CMD:-patch} -p1 --merge < "$patch_file"
+      apply_single_patch "$patch_file"
     done
   done
   echo "Finished applying patches"

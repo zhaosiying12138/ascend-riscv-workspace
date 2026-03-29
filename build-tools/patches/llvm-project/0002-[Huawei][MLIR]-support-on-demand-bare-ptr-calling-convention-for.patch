@@ -1,5 +1,17 @@
+diff --git a/mlir/include/mlir/Config/mlir-config.h.cmake b/mlir/include/mlir/Config/mlir-config.h.cmake
+index dc5579439..ea7cf71fa 100644
+--- a/mlir/include/mlir/Config/mlir-config.h.cmake
++++ b/mlir/include/mlir/Config/mlir-config.h.cmake
+@@ -43,4 +43,7 @@
+    and targets. */
+ #cmakedefine01 MLIR_ENABLE_ROCM_CONVERSIONS
+ 
++/* If set, enables BiShengIR extention to MLIR. */
++#cmakedefine01 BSPUB_DAVINCI_BISHENGIR
++
+ #endif
 diff --git a/mlir/include/mlir/Conversion/LLVMCommon/LoweringOptions.h b/mlir/include/mlir/Conversion/LLVMCommon/LoweringOptions.h
-index c94892fd4f81..09bc688ec4bc 100644
+index c94892fd4..09bc688ec 100644
 --- a/mlir/include/mlir/Conversion/LLVMCommon/LoweringOptions.h
 +++ b/mlir/include/mlir/Conversion/LLVMCommon/LoweringOptions.h
 @@ -14,6 +14,7 @@
@@ -26,7 +38,7 @@ index c94892fd4f81..09bc688ec4bc 100644
      /// Use malloc for heap allocations.
      Malloc,
 diff --git a/mlir/include/mlir/Conversion/LLVMCommon/TypeConverter.h b/mlir/include/mlir/Conversion/LLVMCommon/TypeConverter.h
-index e228229302cf..684288853ee7 100644
+index 38b5e492a..03bf82d11 100644
 --- a/mlir/include/mlir/Conversion/LLVMCommon/TypeConverter.h
 +++ b/mlir/include/mlir/Conversion/LLVMCommon/TypeConverter.h
 @@ -14,6 +14,7 @@
@@ -37,9 +49,9 @@ index e228229302cf..684288853ee7 100644
  #include "mlir/Conversion/LLVMCommon/LoweringOptions.h"
  #include "mlir/IR/BuiltinTypes.h"
  #include "mlir/Transforms/DialectConversion.h"
-@@ -57,6 +58,23 @@ public:
-                                 bool useBarePtrCallConv,
-                                 SignatureConversion &result) const;
+@@ -70,6 +71,23 @@ public:
+                                 SmallVectorImpl<std::optional<NamedAttribute>>
+                                     &byValRefNonPtrAttrs) const;
  
 +#if BSPUB_DAVINCI_BISHENGIR
 +  /// Convert a function type. The arguments and results are converted one by
@@ -62,7 +74,7 @@ index e228229302cf..684288853ee7 100644
    /// LLVM-compatible type. In particular, if more than one value is returned,
    /// create an LLVM dialect structure type with elements that correspond to
 diff --git a/mlir/lib/Conversion/FuncToLLVM/FuncToLLVM.cpp b/mlir/lib/Conversion/FuncToLLVM/FuncToLLVM.cpp
-index 059acb217709..9cb9353e81d2 100644
+index 790e18d2f..3a6b9b01b 100644
 --- a/mlir/lib/Conversion/FuncToLLVM/FuncToLLVM.cpp
 +++ b/mlir/lib/Conversion/FuncToLLVM/FuncToLLVM.cpp
 @@ -14,6 +14,7 @@
@@ -102,16 +114,18 @@ index 059acb217709..9cb9353e81d2 100644
  /// Only retain those attributes that are not constructed by
  /// `LLVMFuncOp::build`.
  static void filterFuncAttributes(FunctionOpInterface func,
-@@ -281,9 +304,24 @@ mlir::convertFuncOpToLLVMFuncOp(FunctionOpInterface funcOp,
-   // LLVMTypeConverter provided to this legalization pattern.
-   auto varargsAttr = funcOp->getAttrOfType<BoolAttr>(varargsAttrName);
-   TypeConverter::SignatureConversion result(funcOp.getNumArguments());
+@@ -319,11 +342,28 @@ mlir::convertFuncOpToLLVMFuncOp(FunctionOpInterface funcOp,
+   // Gather `llvm.byval` and `llvm.byref` arguments whose type convertion was
+   // overriden with an LLVM pointer type for later processing.
+   SmallVector<std::optional<NamedAttribute>> byValRefNonPtrAttrs;
 +#if BSPUB_DAVINCI_BISHENGIR
++  TypeConverter::SignatureConversion result(funcOp.getNumArguments());
 +  Type llvmType;
 +  if (!converter.getOptions().onDemandBarePtrCallConv)
 +    llvmType = converter.convertFunctionSignature(
-+        funcTy, varargsAttr && varargsAttr.getValue(),
-+        shouldUseBarePtrCallConv(funcOp, &converter), result);
++        funcOp, varargsAttr && varargsAttr.getValue(),
++        shouldUseBarePtrCallConv(funcOp, &converter), result,
++        byValRefNonPtrAttrs);
 +  else
 +    llvmType = converter.convertFunctionSignature(
 +        funcTy, varargsAttr && varargsAttr.getValue(),
@@ -120,10 +134,45 @@ index 059acb217709..9cb9353e81d2 100644
 +        /*useBarePtrCallConvForAllResults=*/
 +        shouldUseBarePtrCallConv(funcOp, &converter), result);
 +#else
+   TypeConverter::SignatureConversion result(funcOp.getNumArguments());
    auto llvmType = converter.convertFunctionSignature(
-       funcTy, varargsAttr && varargsAttr.getValue(),
-       shouldUseBarePtrCallConv(funcOp, &converter), result);
+       funcOp, varargsAttr && varargsAttr.getValue(),
+       shouldUseBarePtrCallConv(funcOp, &converter), result,
+       byValRefNonPtrAttrs);
 +#endif
    if (!llvmType)
      return rewriter.notifyMatchFailure(funcOp, "signature conversion failed");
  
+diff --git a/mlir/test/lit.cfg.py b/mlir/test/lit.cfg.py
+index f493e5be5..78f7a842f 100644
+--- a/mlir/test/lit.cfg.py
++++ b/mlir/test/lit.cfg.py
+@@ -347,3 +347,6 @@ if config.run_rocm_tests:
+ 
+ if config.arm_emulator_executable:
+     config.available_features.add("arm-emulator")
++
++if config.bspub_davinci_bishengir:
++    config.available_features.add("bspub_davinci_bishengir")
+diff --git a/mlir/test/lit.site.cfg.py.in b/mlir/test/lit.site.cfg.py.in
+index 132aabe13..ae74ceebf 100644
+--- a/mlir/test/lit.site.cfg.py.in
++++ b/mlir/test/lit.site.cfg.py.in
+@@ -2,6 +2,9 @@
+ 
+ import sys
+ 
++ON = 1
++OFF = 0
++
+ config.target_triple = "@LLVM_TARGET_TRIPLE@"
+ config.llvm_src_root = "@LLVM_SOURCE_DIR@"
+ config.llvm_tools_dir = lit_config.substitute("@LLVM_TOOLS_DIR@")
+@@ -68,6 +71,7 @@ config.riscv_vector_emulator_executable = "@RISCV_VECTOR_EMULATOR_EXECUTABLE@"
+ config.riscv_vector_emulator_options = "@RISCV_VECTOR_EMULATOR_OPTIONS@"
+ config.riscv_emulator_lli_executable = "@RISCV_EMULATOR_LLI_EXECUTABLE@"
+ config.riscv_emulator_utils_lib_dir = "@RISCV_EMULATOR_UTILS_LIB_DIR@"
++config.bspub_davinci_bishengir = @BSPUB_DAVINCI_BISHENGIR@
+ 
+ import lit.llvm
+ lit.llvm.initialize(lit_config, config)

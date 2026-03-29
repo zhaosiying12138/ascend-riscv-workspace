@@ -1,8 +1,18 @@
 #!/usr/bin/env python3
 
 import argparse
+import re
 import subprocess
 from pathlib import Path
+
+
+def strip_hacc_attrs(llvm_mlir: str) -> str:
+    # mlir-translate rejects leftover host-only attrs emitted by the HIVM path.
+    llvm_mlir = re.sub(r',\s*hacc\.[A-Za-z0-9_]+\s*=\s*#[^,}\n]+', '', llvm_mlir)
+    llvm_mlir = re.sub(r'hacc\.[A-Za-z0-9_]+\s*=\s*#[^,}\n]+,\s*', '', llvm_mlir)
+    llvm_mlir = re.sub(r'\{\s*,', '{', llvm_mlir)
+    llvm_mlir = re.sub(r',\s*}', '}', llvm_mlir)
+    return llvm_mlir
 
 
 def main():
@@ -12,6 +22,9 @@ def main():
     parser.add_argument("--output-llvm-ir", required=True, help="Path to output LLVM IR")
     parser.add_argument("--target-triple", default="", help="LLVM target triple")
     parser.add_argument("--data-layout", default="", help="LLVM data layout")
+    parser.add_argument("--target-cpu", default="", help="Target CPU metadata for downstream codegen")
+    parser.add_argument("--target-features", default="", help="Target feature string metadata for downstream codegen")
+    parser.add_argument("--target-abi", default="", help="Target ABI metadata for downstream codegen")
     parser.add_argument("--bishengir-opt", default="bishengir-opt", help="Path to bishengir-opt")
     parser.add_argument("--mlir-translate", default="mlir-translate", help="Path to mlir-translate")
     parser.add_argument("--wrapper-name", default="main", help="CPU runner wrapper name")
@@ -27,6 +40,12 @@ def main():
         pipeline.append(f"target-triple={args.target_triple}")
     if args.data_layout:
         pipeline.append(f"data-layout={args.data_layout}")
+    if args.target_cpu:
+        pipeline.append(f"target-cpu={args.target_cpu}")
+    if args.target_features:
+        pipeline.append(f"target-features={args.target_features}")
+    if args.target_abi:
+        pipeline.append(f"target-abi={args.target_abi}")
     pipeline_arg = " ".join(pipeline)
 
     subprocess.check_call(
@@ -38,6 +57,7 @@ def main():
             str(llvm_mlir_path),
         ]
     )
+    llvm_mlir_path.write_text(strip_hacc_attrs(llvm_mlir_path.read_text()))
     subprocess.check_call(
         [
             args.mlir_translate,

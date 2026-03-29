@@ -382,7 +382,7 @@ parse_arguments() {
                 shift
                 ;;
             --enable-cpu-runner)
-                LLVM_BUILD_TARGETS+=";Native"
+                LLVM_BUILD_TARGETS+=";Native;RISCV"
                 shift
                 ;;
             --build-bishengir-a5)

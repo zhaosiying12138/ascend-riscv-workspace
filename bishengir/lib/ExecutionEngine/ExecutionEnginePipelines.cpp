@@ -44,8 +44,12 @@ class SetLLVMModuleTargetPass
 public:
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SetLLVMModuleTargetPass)
 
-  SetLLVMModuleTargetPass(StringRef targetTriple, StringRef dataLayout)
-      : targetTriple(targetTriple.str()), dataLayout(dataLayout.str()) {}
+  SetLLVMModuleTargetPass(StringRef targetTriple, StringRef dataLayout,
+                          StringRef targetCPU, StringRef targetFeatures,
+                          StringRef targetABI)
+      : targetTriple(targetTriple.str()), dataLayout(dataLayout.str()),
+        targetCPU(targetCPU.str()), targetFeatures(targetFeatures.str()),
+        targetABI(targetABI.str()) {}
 
   void runOnOperation() override {
     ModuleOp module = getOperation();
@@ -57,11 +61,26 @@ public:
       module->setAttr(LLVM::LLVMDialect::getDataLayoutAttrName(),
                       StringAttr::get(module.getContext(), dataLayout));
     }
+    if (!targetCPU.empty()) {
+      module->setAttr("riscv.target_cpu",
+                      StringAttr::get(module.getContext(), targetCPU));
+    }
+    if (!targetFeatures.empty()) {
+      module->setAttr("riscv.target_features",
+                      StringAttr::get(module.getContext(), targetFeatures));
+    }
+    if (!targetABI.empty()) {
+      module->setAttr("riscv.target_abi",
+                      StringAttr::get(module.getContext(), targetABI));
+    }
   }
 
 private:
   std::string targetTriple;
   std::string dataLayout;
+  std::string targetCPU;
+  std::string targetFeatures;
+  std::string targetABI;
 };
 
 } // namespace
@@ -114,9 +133,12 @@ void execution_engine::buildCPURunnerPipeline(
   pm.addPass(createConvertIndexToLLVMPass());
   pm.addPass(createArithToLLVMConversionPass());
   pm.addPass(createReconcileUnrealizedCastsPass());
-  if (!options.targetTriple.empty() || !options.dataLayout.empty()) {
+  if (!options.targetTriple.empty() || !options.dataLayout.empty() ||
+      !options.targetCPU.empty() || !options.targetFeatures.empty() ||
+      !options.targetABI.empty()) {
     pm.addPass(std::make_unique<SetLLVMModuleTargetPass>(
-        options.targetTriple, options.dataLayout));
+        options.targetTriple, options.dataLayout, options.targetCPU,
+        options.targetFeatures, options.targetABI));
   }
 }
 
