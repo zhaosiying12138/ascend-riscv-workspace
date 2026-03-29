@@ -171,6 +171,60 @@ def test_compiled_kernel_artifact_only_mode(monkeypatch, tmp_path):
         kernel._init_handles()
 
 
+def test_hivm_handoff_forwards_riscv_target_options(monkeypatch, tmp_path):
+    from triton.backends.ascend import compiler as ascend_compiler
+
+    recorded = {}
+
+    def fake_check_call(cmd, *args, **kwargs):
+        recorded["cmd"] = list(cmd)
+        llvm_mlir_path = Path(cmd[cmd.index("--output-llvm-mlir") + 1])
+        llvm_ir_path = Path(cmd[cmd.index("--output-llvm-ir") + 1])
+        llvm_mlir_path.write_text(
+            'module attributes {llvm.target_triple = "riscv64-unknown-linux-gnu"} {\n'
+            '  llvm.func @kernel() attributes {target_cpu = "generic-rv64", '
+            'target_features = #llvm.target_features<["+m", "+a", "+f", "+d", "+c", "+v", "+zfh", "+zvl128b"]>} {\n'
+            "    llvm.return\n"
+            "  }\n"
+            "}\n"
+        )
+        llvm_ir_path.write_text(
+            'target triple = "riscv64-unknown-linux-gnu"\n'
+            'attributes #0 = { "target-cpu"="generic-rv64" '
+            '"target-features"="+m,+a,+f,+d,+c,+v,+zfh,+zvl128b" }\n'
+        )
+
+    monkeypatch.setattr(ascend_compiler.subprocess, "check_call", fake_check_call)
+    monkeypatch.setattr(ascend_compiler, "_get_ascendnpu_ir_hivm_tool_path", lambda: "/tmp/hivm_to_llvm.py")
+    monkeypatch.setattr(ascend_compiler, "_get_bishengir_opt_path", lambda: "/tmp/bishengir-opt")
+    monkeypatch.setattr(ascend_compiler, "_get_mlir_path", lambda *_: "/tmp/mlir-translate")
+
+    opt = ascend_compiler.CPUOptions(
+        target_triple="riscv64-unknown-linux-gnu",
+        target_cpu="generic-rv64",
+        target_features="+m,+a,+f,+d,+c,+v,+zfh,+zvl128b",
+        target_abi="lp64d",
+        target_data_layout="e-m:e-p:64:64-i64:64-i128:128-n32:64-S128",
+        emit_artifacts_dir=str(tmp_path),
+    )
+    llvm_mlir = ascend_compiler.hivm_to_llvmmlir(
+        "module {}",
+        {"hash": "feedface"},
+        opt,
+    )
+
+    assert "--target-cpu" in recorded["cmd"]
+    assert recorded["cmd"][recorded["cmd"].index("--target-cpu") + 1] == "generic-rv64"
+    assert "--target-features" in recorded["cmd"]
+    assert (
+        recorded["cmd"][recorded["cmd"].index("--target-features") + 1]
+        == "+m,+a,+f,+d,+c,+v,+zfh,+zvl128b"
+    )
+    assert "--target-abi" in recorded["cmd"]
+    assert recorded["cmd"][recorded["cmd"].index("--target-abi") + 1] == "lp64d"
+    assert 'target_cpu = "generic-rv64"' in llvm_mlir
+
+
 def test_kernel_in_thread(device):
     # Test calling in a new thread sets a valid device context
     buf = torch.zeros((38016 * 1024, ), dtype=torch.float32, device=device)
