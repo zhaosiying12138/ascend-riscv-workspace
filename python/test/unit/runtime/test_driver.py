@@ -248,6 +248,44 @@ def test_bishengir_opt_prefers_pinned_workspace_build(monkeypatch, tmp_path):
     monkeypatch.setattr(ascend_utils.shutil, "which", lambda _: str(stale_opt))
 
     assert ascend_compiler._get_bishengir_opt_path() == str(pinned_opt)
+
+
+def test_mlir_path_prefers_pinned_workspace_build(monkeypatch, tmp_path):
+    from triton.backends.ascend import utils as ascend_utils
+
+    workspace_root = tmp_path / "workspace"
+    mlir_tool = workspace_root / "build" / "ascendnpu-ir-pinned" / "tools" / "mlir" / "tools" / "mlir-opt"
+    mlir_tool.parent.mkdir(parents=True)
+    mlir_tool.write_text("")
+    mlir_tool.chmod(0o755)
+
+    fake_utils = workspace_root / "triton-ascend" / "third_party" / "ascend" / "backend" / "utils.py"
+    fake_utils.parent.mkdir(parents=True)
+    fake_utils.write_text("# test")
+
+    monkeypatch.setattr(ascend_utils, "__file__", str(fake_utils))
+    monkeypatch.delenv("MLIR_ROOT", raising=False)
+
+    assert ascend_utils._get_mlir_path("bin", "mlir-opt") == str(mlir_tool)
+
+
+def test_llvm_path_falls_back_to_standalone_install(monkeypatch, tmp_path):
+    from triton.backends.ascend import utils as ascend_utils
+
+    workspace_root = tmp_path / "workspace"
+    clang_tool = workspace_root / "install" / "llvm20-standalone" / "bin" / "clang"
+    clang_tool.parent.mkdir(parents=True)
+    clang_tool.write_text("")
+    clang_tool.chmod(0o755)
+
+    fake_utils = workspace_root / "triton-ascend" / "third_party" / "ascend" / "backend" / "utils.py"
+    fake_utils.parent.mkdir(parents=True)
+    fake_utils.write_text("# test")
+
+    monkeypatch.setattr(ascend_utils, "__file__", str(fake_utils))
+    monkeypatch.delenv("LLVM_ROOT", raising=False)
+
+    assert ascend_utils._get_llvm_path("bin", "clang") == str(clang_tool)
     assert "--target-abi" in recorded["cmd"]
     assert recorded["cmd"][recorded["cmd"].index("--target-abi") + 1] == "lp64d"
     assert 'target_cpu = "generic-rv64"' in llvm_mlir

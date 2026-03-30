@@ -137,18 +137,49 @@ def _get_triton_adapter_opt_path() -> str:
     return path
 
 
+def _get_workspace_root() -> Path:
+    return Path(__file__).resolve().parents[4]
+
+
+def _find_tool_with_fallback(env_var: str, relative_candidates) -> str:
+    env_root = os.getenv(env_var, "")
+    if env_root:
+        return os.path.join(env_root, *relative_candidates[0])
+
+    workspace_root = _get_workspace_root()
+    search_roots = [
+        workspace_root / "install" / "ascendnpu-ir-pinned",
+        workspace_root / "build" / "ascendnpu-ir-pinned",
+        workspace_root / "install" / "llvm20-bishengir",
+        workspace_root / "install" / "llvm20-standalone",
+    ]
+    for root in search_roots:
+        for rel in relative_candidates:
+            candidate = root.joinpath(*rel)
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+    raise EnvironmentError(f"{env_var} is not set and no matching tool was found in the workspace.")
+
+
 def _get_mlir_path(path: str, *paths) -> str:
-    root_path = os.getenv("MLIR_ROOT", "")
-    if root_path == "":
-        raise EnvironmentError("MLIR_ROOT is not set.")
-    return os.path.join(root_path, path, *paths)
+    requested = (path, *paths)
+    fallback_candidates = [requested]
+    if path == "bin" and paths:
+        fallback_candidates.extend(
+            [
+                ("tools", "mlir", "tools", paths[-1]),
+                ("tools", "mlir", "lib", "Tools", paths[-1]),
+            ]
+        )
+    return _find_tool_with_fallback("MLIR_ROOT", fallback_candidates)
 
 
 def _get_llvm_path(path: str, *paths) -> str:
-    root_path = os.getenv("LLVM_ROOT", "")
-    if root_path == "":
-        raise EnvironmentError("LLVM_ROOT is not set.")
-    return os.path.join(root_path, path, *paths)
+    requested = (path, *paths)
+    fallback_candidates = [requested]
+    if path == "bin" and paths:
+        fallback_candidates.append(("tools", paths[-1]))
+    return _find_tool_with_fallback("LLVM_ROOT", fallback_candidates)
 
 
 def _get_npucompiler_path() -> str:
@@ -186,7 +217,7 @@ def _get_bishengir_opt_path() -> str:
     env_path = os.getenv("TRITON_BISHENGIR_OPT_PATH", "")
     if env_path:
         return env_path
-    workspace_root = Path(__file__).resolve().parents[4]
+    workspace_root = _get_workspace_root()
     candidates = [
         workspace_root / "build" / "ascendnpu-ir-pinned" / "bin" / "bishengir-opt",
         workspace_root / "install" / "ascendnpu-ir-pinned" / "bin" / "bishengir-opt",
