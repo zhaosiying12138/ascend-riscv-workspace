@@ -220,6 +220,34 @@ def test_hivm_handoff_forwards_riscv_target_options(monkeypatch, tmp_path):
         recorded["cmd"][recorded["cmd"].index("--target-features") + 1]
         == "+m,+a,+f,+d,+c,+v,+zfh,+zvl128b"
     )
+
+
+def test_bishengir_opt_prefers_pinned_workspace_build(monkeypatch, tmp_path):
+    from triton.backends.ascend import compiler as ascend_compiler
+    from triton.backends.ascend import utils as ascend_utils
+
+    workspace_root = tmp_path / "workspace"
+    pinned_bin = workspace_root / "build" / "ascendnpu-ir-pinned" / "bin"
+    stale_bin = workspace_root / "build" / "ascendnpu-ir" / "bin"
+    pinned_bin.mkdir(parents=True)
+    stale_bin.mkdir(parents=True)
+
+    pinned_opt = pinned_bin / "bishengir-opt"
+    stale_opt = stale_bin / "bishengir-opt"
+    pinned_opt.write_text("")
+    stale_opt.write_text("")
+    pinned_opt.chmod(0o755)
+    stale_opt.chmod(0o755)
+
+    fake_utils = workspace_root / "triton-ascend" / "third_party" / "ascend" / "backend" / "utils.py"
+    fake_utils.parent.mkdir(parents=True)
+    fake_utils.write_text("# test")
+
+    monkeypatch.setattr(ascend_utils, "__file__", str(fake_utils))
+    monkeypatch.delenv("TRITON_BISHENGIR_OPT_PATH", raising=False)
+    monkeypatch.setattr(ascend_utils.shutil, "which", lambda _: str(stale_opt))
+
+    assert ascend_compiler._get_bishengir_opt_path() == str(pinned_opt)
     assert "--target-abi" in recorded["cmd"]
     assert recorded["cmd"][recorded["cmd"].index("--target-abi") + 1] == "lp64d"
     assert 'target_cpu = "generic-rv64"' in llvm_mlir

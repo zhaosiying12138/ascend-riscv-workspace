@@ -186,11 +186,10 @@ def _get_bishengir_opt_path() -> str:
     env_path = os.getenv("TRITON_BISHENGIR_OPT_PATH", "")
     if env_path:
         return env_path
-    opt_path = shutil.which("bishengir-opt")
-    if opt_path is not None:
-        return opt_path
     workspace_root = Path(__file__).resolve().parents[4]
     candidates = [
+        workspace_root / "build" / "ascendnpu-ir-pinned" / "bin" / "bishengir-opt",
+        workspace_root / "install" / "ascendnpu-ir-pinned" / "bin" / "bishengir-opt",
         workspace_root / "build" / "ascendnpu-ir" / "bin" / "bishengir-opt",
         workspace_root / "AscendNPU-IR" / "build" / "bin" / "bishengir-opt",
         workspace_root / "AscendNPU-IR" / "build" / "ascendnpu-ir" / "bin" / "bishengir-opt",
@@ -198,6 +197,9 @@ def _get_bishengir_opt_path() -> str:
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
+    opt_path = shutil.which("bishengir-opt")
+    if opt_path is not None:
+        return opt_path
     raise EnvironmentError("Couldn't find executable bishengir-opt or TRITON_BISHENGIR_OPT_PATH.")
 
 
