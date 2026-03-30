@@ -184,6 +184,25 @@ def parse(full_name, ext, context):
         return Path(full_name).read_bytes()
 
 
+def _build_arg_descriptors(signature, arg_names):
+    descriptors = []
+    for ordinal, (arg_key, arg_type) in enumerate(signature.items()):
+        arg_key_str = str(arg_key)
+        arg_index = int(arg_key_str) if arg_key_str.isdigit() else ordinal
+        arg_name = arg_names[arg_index] if arg_index < len(arg_names) else f"arg{arg_index}"
+        is_pointer = arg_type.startswith("*")
+        descriptors.append({
+            "ordinal": ordinal,
+            "arg_index": arg_index,
+            "arg_key": arg_key_str,
+            "name": arg_name,
+            "type": arg_type,
+            "kind": "tensor" if is_pointer else "scalar",
+            "pointee_type": arg_type[1:] if is_pointer else "",
+        })
+    return descriptors
+
+
 def filter_traceback(e: BaseException):
     """
     Removes code_generator.py and related files from tracebacks.
@@ -263,6 +282,9 @@ def compile(src, target=None, options=None, _env_vars=None):
         "target": target,
         "signature": src.signature,
         "arg_names": getattr(getattr(src, "fn", None), "arg_names", []),
+        "arg_descriptors": _build_arg_descriptors(
+            src.signature, getattr(getattr(src, "fn", None), "arg_names", [])
+        ),
         "constexprs": list(getattr(getattr(src, "fn", None), "constexprs", [])),
         **options.__dict__,
         **env_vars,

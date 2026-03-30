@@ -1293,6 +1293,7 @@ class AscendBackend(BaseBackend):
                 "debug": metadata.debug,
                 "signature": metadata.signature,
                 "binary_ext": metadata.binary_ext,
+                "arg_descriptors": metadata.arg_descriptors,
                 "target_triple": metadata.target_triple,
                 "target_cpu": metadata.target_cpu,
                 "target_features": metadata.target_features,
