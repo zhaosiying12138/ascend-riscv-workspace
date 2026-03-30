@@ -107,9 +107,11 @@ private:
 void execution_engine::buildCPURunnerPipeline(
     OpPassManager &pm, const CPURunnerPipelineOptions &options) {
   // Preprocessing Passes
-  ExecutionEngineHostMainCreatorOptions hostFuncWrapperOpts;
-  hostFuncWrapperOpts.wrapperName = options.wrapperName;
-  pm.addPass(execution_engine::createCreateHostMainPass(hostFuncWrapperOpts));
+  if (!options.wrapperName.empty()) {
+    ExecutionEngineHostMainCreatorOptions hostFuncWrapperOpts;
+    hostFuncWrapperOpts.wrapperName = options.wrapperName;
+    pm.addPass(execution_engine::createCreateHostMainPass(hostFuncWrapperOpts));
+  }
 
   // Conversion to upstream dialect Passes
   pm.addPass(createConvertHIVMToUpstreamPass());
