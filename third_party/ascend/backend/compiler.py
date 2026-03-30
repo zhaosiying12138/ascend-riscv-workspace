@@ -1154,6 +1154,7 @@ class CPUOptions:
     qemu_partition_workers: int = 1
     qemu_partition_axis: int = 0
     qemu_partition_arg_indices_json: str = ""
+    qemu_partition_arg_names_json: str = ""
     qemu_partition_dependencies_json: str = ""
     qemu_partition_linkages_json: str = ""
     emit_artifacts_dir: str = ""
@@ -1174,6 +1175,26 @@ class CPUOptions:
     extern_libs: dict = None
 
     def __post_init__(self):
+        env_partition_workers = os.getenv("TRITON_QEMU_PARTITION_WORKERS")
+        env_partition_axis = os.getenv("TRITON_QEMU_PARTITION_AXIS")
+        env_partition_arg_indices = os.getenv("TRITON_QEMU_PARTITION_ARG_INDICES", "")
+        env_partition_arg_names = os.getenv("TRITON_QEMU_PARTITION_ARG_NAMES", "")
+        env_partition_dependencies = os.getenv("TRITON_QEMU_PARTITION_DEPENDENCIES", "")
+        env_partition_linkages = os.getenv("TRITON_QEMU_PARTITION_LINKAGES", "")
+
+        if env_partition_workers:
+            object.__setattr__(self, "qemu_partition_workers", int(env_partition_workers))
+        if env_partition_axis:
+            object.__setattr__(self, "qemu_partition_axis", int(env_partition_axis))
+        if env_partition_arg_indices:
+            object.__setattr__(self, "qemu_partition_arg_indices_json", env_partition_arg_indices)
+        if env_partition_arg_names:
+            object.__setattr__(self, "qemu_partition_arg_names_json", env_partition_arg_names)
+        if env_partition_dependencies:
+            object.__setattr__(self, "qemu_partition_dependencies_json", env_partition_dependencies)
+        if env_partition_linkages:
+            object.__setattr__(self, "qemu_partition_linkages_json", env_partition_linkages)
+
         if self.qemu_partition_workers < 1:
             object.__setattr__(self, "qemu_partition_workers", 1)
         backend_arch = os.getenv("TRITON_CPU_BACKEND_ARCH", "")
@@ -1306,6 +1327,7 @@ class AscendBackend(BaseBackend):
                 "qemu_partition_workers": metadata.qemu_partition_workers,
                 "qemu_partition_axis": metadata.qemu_partition_axis,
                 "qemu_partition_arg_indices_json": metadata.qemu_partition_arg_indices_json,
+                "qemu_partition_arg_names_json": metadata.qemu_partition_arg_names_json,
                 "qemu_partition_dependencies_json": metadata.qemu_partition_dependencies_json,
                 "qemu_partition_linkages_json": metadata.qemu_partition_linkages_json,
                 "arg_names": metadata.arg_names,

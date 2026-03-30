@@ -105,6 +105,16 @@ def _parse_partition_json(raw_value, default):
 
 
 def _get_partition_arg_indices(signature_items, packed_metadata):
+    raw_names = _parse_partition_json(
+        packed_metadata.get("qemu_partition_arg_names_json", ""), []
+    )
+    if raw_names:
+        arg_descriptors = packed_metadata.get("arg_descriptors", [])
+        name_to_index = {desc["name"]: int(desc["arg_index"]) for desc in arg_descriptors}
+        missing = [name for name in raw_names if name not in name_to_index]
+        if missing:
+            raise RuntimeError(f"Unknown partition arg names: {missing}")
+        return {name_to_index[name] for name in raw_names}
     raw_indices = _parse_partition_json(
         packed_metadata.get("qemu_partition_arg_indices_json", ""), []
     )
@@ -644,6 +654,9 @@ def make_riscv_qemu_launcher(signature_items, kernel_name):
             "partition_count": partition_count,
             "partition_axis": int(packed_metadata.get("qemu_partition_axis", 0)),
             "partition_arg_indices": sorted(_get_partition_arg_indices(signature_items, packed_metadata)),
+            "partition_arg_names": _parse_partition_json(
+                packed_metadata.get("qemu_partition_arg_names_json", ""), []
+            ),
             "dependencies": dependencies,
             "linkages": linkages,
         }
