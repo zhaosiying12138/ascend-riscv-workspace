@@ -20,6 +20,8 @@
 
 from triton.runtime.cache import get_cache_manager, get_dump_manager
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+import json
 import tempfile
 import os
 import sysconfig
@@ -92,6 +94,103 @@ def _read_tensor_bytes(path: Path, original: torch.Tensor, host_template: torch.
     updated.view(torch.uint8).copy_(byte_tensor)
     with torch.no_grad():
         original.copy_(updated.to(device=original.device, dtype=original.dtype))
+
+
+def _parse_partition_json(raw_value, default):
+    if not raw_value:
+        return default
+    if isinstance(raw_value, str):
+        return json.loads(raw_value)
+    return raw_value
+
+
+def _get_partition_arg_indices(signature_items, packed_metadata):
+    raw_indices = _parse_partition_json(
+        packed_metadata.get("qemu_partition_arg_indices_json", ""), []
+    )
+    if raw_indices:
+        return {int(idx) for idx in raw_indices}
+    return {
+        arg_index
+        for arg_index, (_, ty) in enumerate(signature_items)
+        if ty.startswith("*")
+    }
+
+
+def _slice_tensor_partition(tensor: torch.Tensor, axis: int, partition_id: int, partition_count: int):
+    if tensor.dim() == 0:
+        raise RuntimeError("Cannot partition a scalar tensor argument")
+    dim_size = tensor.shape[axis]
+    base = dim_size // partition_count
+    rem = dim_size % partition_count
+    part_size = base + (1 if partition_id < rem else 0)
+    start = partition_id * base + min(partition_id, rem)
+    return tensor.narrow(axis, start, part_size)
+
+
+def _materialize_partition_args(signature_items, args, packed_metadata, partition_id: int):
+    partition_count = int(packed_metadata.get("qemu_partition_workers", 1))
+    axis = int(packed_metadata.get("qemu_partition_axis", 0))
+    partition_arg_indices = _get_partition_arg_indices(signature_items, packed_metadata)
+    partitioned_args = list(args)
+    for arg_index, ((_, ty), arg) in enumerate(zip(signature_items, args)):
+        if arg_index not in partition_arg_indices or not ty.startswith("*") or arg is None:
+            continue
+        if not isinstance(arg, torch.Tensor):
+            raise TypeError(
+                f"Partitioned RISCV launcher expects tensor arguments for pointer parameter {arg_index}"
+            )
+        partitioned_args[arg_index] = _slice_tensor_partition(arg, axis, partition_id, partition_count)
+    return partitioned_args
+
+
+def _build_partition_waves(partition_count: int, dependencies):
+    deps_by_consumer = {partition_id: set() for partition_id in range(partition_count)}
+    users_by_producer = {partition_id: set() for partition_id in range(partition_count)}
+    for producer, consumer in dependencies:
+        producer = int(producer)
+        consumer = int(consumer)
+        deps_by_consumer[consumer].add(producer)
+        users_by_producer[producer].add(consumer)
+
+    remaining = {partition_id: len(deps) for partition_id, deps in deps_by_consumer.items()}
+    ready = sorted([partition_id for partition_id, dep_count in remaining.items() if dep_count == 0])
+    waves = []
+    visited = 0
+    while ready:
+        current_wave = ready
+        waves.append(current_wave)
+        next_ready = []
+        for producer in current_wave:
+            visited += 1
+            for consumer in sorted(users_by_producer[producer]):
+                remaining[consumer] -= 1
+                if remaining[consumer] == 0:
+                    next_ready.append(consumer)
+        ready = sorted(next_ready)
+    if visited != partition_count:
+        raise RuntimeError("Partition dependency graph contains a cycle")
+    return waves
+
+
+def _apply_partition_linkages(partition_args_by_id, linkages, completed_partitions, current_wave):
+    for linkage in linkages:
+        producer_partition = int(linkage["producer_partition"])
+        consumer_partition = int(linkage["consumer_partition"])
+        if producer_partition not in completed_partitions or consumer_partition not in current_wave:
+            continue
+        producer_arg_index = int(linkage["producer_arg_index"])
+        consumer_arg_index = int(linkage["consumer_arg_index"])
+        producer_tensor = partition_args_by_id[producer_partition][producer_arg_index]
+        consumer_tensor = partition_args_by_id[consumer_partition][consumer_arg_index]
+        if not isinstance(producer_tensor, torch.Tensor) or not isinstance(consumer_tensor, torch.Tensor):
+            raise TypeError("Partition linkage currently supports tensor arguments only")
+        if producer_tensor.shape != consumer_tensor.shape:
+            raise RuntimeError(
+                f"Partition linkage shape mismatch: producer {producer_tensor.shape} vs consumer {consumer_tensor.shape}"
+            )
+        with torch.no_grad():
+            consumer_tensor.copy_(producer_tensor)
 
 
 def _generate_riscv_guest_src(signature_items, kernel_name: str) -> str:
@@ -460,58 +559,120 @@ def _materialize_prebuilt_elf(elf_bytes: bytes, packed_metadata):
     return cache.put(elf_bytes, filename, binary=True)
 
 
+def _launch_single_riscv_partition(
+    elf_path,
+    signature_items,
+    packed_metadata,
+    partition_args,
+    partition_id: int,
+):
+    qemu_executable = packed_metadata.get("qemu_executable", "qemu-riscv64")
+    qemu_sysroot = packed_metadata.get("qemu_sysroot", "")
+    qemu_cpu = packed_metadata.get("qemu_cpu", "")
+
+    ptr_paths = []
+    staged_tensors = []
+    meta_words = []
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmpdir = Path(tmpdir)
+        meta_path = tmpdir / "meta.bin"
+
+        for arg_index, ((_, ty), arg) in enumerate(zip(signature_items, partition_args)):
+            if ty.startswith("*"):
+                ptr_path = tmpdir / f"partition{partition_id}_arg{arg_index}.bin"
+                if arg is None:
+                    ptr_path.write_bytes(b"")
+                    ptr_paths.append(str(ptr_path))
+                    meta_words.extend([0, 0])
+                    continue
+                if not isinstance(arg, torch.Tensor):
+                    raise TypeError(
+                        f"RISCV CPU backend currently expects tensor arguments for pointer parameter {arg_index}"
+                    )
+                host_tensor = _write_tensor_bytes(ptr_path, arg)
+                staged_tensors.append((arg, host_tensor, ptr_path))
+                ptr_paths.append(str(ptr_path))
+                meta_words.extend([host_tensor.numel() * host_tensor.element_size(), 0])
+            else:
+                meta_words.extend([0, _scalar_arg_bits(arg, ty)])
+
+        meta_path.write_bytes(struct.pack("<" + "QQ" * len(signature_items), *meta_words))
+
+        cmd = [qemu_executable]
+        if qemu_cpu:
+            cmd += ["-cpu", qemu_cpu]
+        if qemu_sysroot:
+            cmd += ["-L", qemu_sysroot]
+        cmd += [elf_path, str(meta_path), *ptr_paths]
+        subprocess.check_call(cmd)
+
+        for original, host_tensor, ptr_path in staged_tensors:
+            _read_tensor_bytes(ptr_path, original, host_tensor)
+
+
 def make_riscv_qemu_launcher(signature_items, kernel_name):
     def launch(gridX, gridY, gridZ, stream, cu_function,
                packed_metadata, launch_metadata,
                launch_enter_hook, launch_exit_hook,
                *args):
-        qemu_executable = packed_metadata.get("qemu_executable", "qemu-riscv64")
-        qemu_sysroot = packed_metadata.get("qemu_sysroot", "")
-        qemu_cpu = packed_metadata.get("qemu_cpu", "")
         if isinstance(cu_function, bytes):
             elf_path = _materialize_prebuilt_elf(cu_function, packed_metadata)
         else:
             asm_src = _normalize_asm_source(cu_function)
             elf_path = _compile_riscv_guest_elf(asm_src, signature_items, packed_metadata)
+        partition_count = int(packed_metadata.get("qemu_partition_workers", 1))
+        dependencies = _parse_partition_json(
+            packed_metadata.get("qemu_partition_dependencies_json", ""), []
+        )
+        linkages = _parse_partition_json(
+            packed_metadata.get("qemu_partition_linkages_json", ""), []
+        )
 
-        ptr_paths = []
-        staged_tensors = []
-        meta_words = []
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmpdir = Path(tmpdir)
-            meta_path = tmpdir / "meta.bin"
+        if partition_count <= 1:
+            _launch_single_riscv_partition(
+                elf_path, signature_items, packed_metadata, args, 0
+            )
+            return
 
-            for arg_index, ((_, ty), arg) in enumerate(zip(signature_items, args)):
-                if ty.startswith("*"):
-                    ptr_path = tmpdir / f"arg{arg_index}.bin"
-                    if arg is None:
-                        ptr_path.write_bytes(b"")
-                        ptr_paths.append(str(ptr_path))
-                        meta_words.extend([0, 0])
-                        continue
-                    if not isinstance(arg, torch.Tensor):
-                        raise TypeError(
-                            f"RISCV CPU backend currently expects tensor arguments for pointer parameter {arg_index}"
-                        )
-                    host_tensor = _write_tensor_bytes(ptr_path, arg)
-                    staged_tensors.append((arg, host_tensor, ptr_path))
-                    ptr_paths.append(str(ptr_path))
-                    meta_words.extend([host_tensor.numel() * host_tensor.element_size(), 0])
-                else:
-                    meta_words.extend([0, _scalar_arg_bits(arg, ty)])
-
-            meta_path.write_bytes(struct.pack("<" + "QQ" * len(signature_items), *meta_words))
-
-            cmd = [qemu_executable]
-            if qemu_cpu:
-                cmd += ["-cpu", qemu_cpu]
-            if qemu_sysroot:
-                cmd += ["-L", qemu_sysroot]
-            cmd += [elf_path, str(meta_path), *ptr_paths]
-            subprocess.check_call(cmd)
-
-            for original, host_tensor, ptr_path in staged_tensors:
-                _read_tensor_bytes(ptr_path, original, host_tensor)
+        partition_args_by_id = {
+            partition_id: _materialize_partition_args(
+                signature_items, args, packed_metadata, partition_id
+            )
+            for partition_id in range(partition_count)
+        }
+        partition_plan = {
+            "partition_count": partition_count,
+            "partition_axis": int(packed_metadata.get("qemu_partition_axis", 0)),
+            "partition_arg_indices": sorted(_get_partition_arg_indices(signature_items, packed_metadata)),
+            "dependencies": dependencies,
+            "linkages": linkages,
+        }
+        _emit_runtime_artifact(
+            packed_metadata,
+            "partition_plan.json",
+            json.dumps(partition_plan, indent=2),
+            binary=False,
+        )
+        completed_partitions = set()
+        for wave in _build_partition_waves(partition_count, dependencies):
+            _apply_partition_linkages(
+                partition_args_by_id, linkages, completed_partitions, wave
+            )
+            with ThreadPoolExecutor(max_workers=len(wave)) as executor:
+                futures = [
+                    executor.submit(
+                        _launch_single_riscv_partition,
+                        elf_path,
+                        signature_items,
+                        packed_metadata,
+                        partition_args_by_id[partition_id],
+                        partition_id,
+                    )
+                    for partition_id in wave
+                ]
+                for future in futures:
+                    future.result()
+            completed_partitions.update(wave)
 
     return launch
 

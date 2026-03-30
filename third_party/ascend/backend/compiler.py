@@ -1151,6 +1151,11 @@ class CPUOptions:
     qemu_executable: str = "qemu-riscv64"
     qemu_cpu: str = ""
     qemu_sysroot: str = ""
+    qemu_partition_workers: int = 1
+    qemu_partition_axis: int = 0
+    qemu_partition_arg_indices_json: str = ""
+    qemu_partition_dependencies_json: str = ""
+    qemu_partition_linkages_json: str = ""
     emit_artifacts_dir: str = ""
     stop_after_hivm: bool = False
     rvv_opt_level: str = ""
@@ -1169,6 +1174,8 @@ class CPUOptions:
     extern_libs: dict = None
 
     def __post_init__(self):
+        if self.qemu_partition_workers < 1:
+            object.__setattr__(self, "qemu_partition_workers", 1)
         backend_arch = os.getenv("TRITON_CPU_BACKEND_ARCH", "")
         if backend_arch.startswith("riscv64"):
             if not self.target_triple:
@@ -1295,6 +1302,12 @@ class AscendBackend(BaseBackend):
                 "qemu_executable": metadata.qemu_executable,
                 "qemu_cpu": metadata.qemu_cpu,
                 "qemu_sysroot": metadata.qemu_sysroot,
+                "qemu_partition_workers": metadata.qemu_partition_workers,
+                "qemu_partition_axis": metadata.qemu_partition_axis,
+                "qemu_partition_arg_indices_json": metadata.qemu_partition_arg_indices_json,
+                "qemu_partition_dependencies_json": metadata.qemu_partition_dependencies_json,
+                "qemu_partition_linkages_json": metadata.qemu_partition_linkages_json,
+                "arg_names": metadata.arg_names,
                 "emit_artifacts_dir": metadata.emit_artifacts_dir,
                 "clang_march": "rv64gcv_zfh_zvl128b",
             }
