@@ -352,6 +352,8 @@ def hivm_to_llvmmlir(hivm: str, metadata, opt):
                 str(llvm_mlir_path),
                 "--output-llvm-ir",
                 str(llvm_ll_path),
+                "--wrapper-name",
+                "",
                 "--target-triple",
                 target["triple"],
                 "--data-layout",
