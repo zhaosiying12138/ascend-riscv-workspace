@@ -63,6 +63,13 @@ def main():
     parser = argparse.ArgumentParser(description="Run official FlashAttention forward acceptance cases.")
     parser.add_argument("--flash-attn-root", default="flash-attention", help="Path to the flash-attention repo")
     parser.add_argument("--artifact-dir", default="artifacts/flashattn-forward", help="Path to validation artifacts")
+    parser.add_argument("--partition-workers", type=int, default=1, help="Number of QEMU partitions")
+    parser.add_argument("--partition-axis", type=int, default=0, help="Tensor axis used for partitioning")
+    parser.add_argument(
+        "--partition-arg-names",
+        default="",
+        help="JSON array of kernel argument names to partition, if known",
+    )
     args = parser.parse_args()
 
     if not torch.cuda.is_available():
@@ -70,6 +77,10 @@ def main():
 
     os.environ.setdefault("TRITON_ACTIVE_BACKEND", "ascend")
     os.environ.setdefault("TRITON_CPU_BACKEND_ARCH", "riscv64-qemu")
+    os.environ["TRITON_QEMU_PARTITION_WORKERS"] = str(max(1, args.partition_workers))
+    os.environ["TRITON_QEMU_PARTITION_AXIS"] = str(args.partition_axis)
+    if args.partition_arg_names:
+        os.environ["TRITON_QEMU_PARTITION_ARG_NAMES"] = args.partition_arg_names
 
     flash_attn_root = Path(args.flash_attn_root).resolve()
     artifact_dir = Path(args.artifact_dir).resolve()

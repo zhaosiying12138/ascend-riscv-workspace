@@ -86,6 +86,11 @@ def run_independent_partition_smoke(cpu_driver, artifact_root: Path):
         "hash": "partition_independent",
         "kernel_name": "kernel",
         "emit_artifacts_dir": str(artifact_root),
+        "arg_descriptors": [
+            {"name": "a", "arg_index": 0},
+            {"name": "b", "arg_index": 1},
+            {"name": "out", "arg_index": 2},
+        ],
         "qemu_partition_workers": 2,
         "qemu_partition_axis": 0,
         "qemu_partition_arg_indices_json": json.dumps([0, 1, 2]),
@@ -125,9 +130,14 @@ def run_dependency_partition_smoke(cpu_driver, artifact_root: Path):
         "hash": "partition_dependency",
         "kernel_name": "kernel",
         "emit_artifacts_dir": str(artifact_root),
+        "arg_descriptors": [
+            {"name": "a", "arg_index": 0},
+            {"name": "b", "arg_index": 1},
+            {"name": "out", "arg_index": 2},
+        ],
         "qemu_partition_workers": 2,
         "qemu_partition_axis": 0,
-        "qemu_partition_arg_indices_json": json.dumps([0, 1, 2]),
+        "qemu_partition_arg_names_json": json.dumps(["a", "b", "out"]),
         "qemu_partition_dependencies_json": json.dumps([[0, 1]]),
         "qemu_partition_linkages_json": json.dumps(
             [
@@ -148,6 +158,7 @@ def run_dependency_partition_smoke(cpu_driver, artifact_root: Path):
     assert torch.allclose(out, expected)
     plan = json.loads((artifact_root / "partition_dependency" / "partition_plan.json").read_text())
     assert plan["dependencies"] == [[0, 1]]
+    assert plan["partition_arg_names"] == ["a", "b", "out"]
     assert plan["linkages"][0]["consumer_partition"] == 1
 
 
