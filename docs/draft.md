@@ -192,6 +192,41 @@ Additional RISCV-specific work:
 - attach RISCV triple, ABI, CPU, and feature string to the final LLVM IR
 - add RVV-oriented canonicalization and lowering for FlashAttention hotspots
 
+### Structured Vector Lowering Requirement
+
+For the RISCV64+RVV path, `AscendNPU-IR` should not stop at merely producing
+generic scalar LLVM IR. A required design direction is to lower `HIVM` and
+`HFusion` patterns into a vector-friendly upstream stack built from:
+
+- `LLVM`
+- `arith`
+- `math`
+- `scf`
+- `affine`
+- `vector`
+
+The intention is to preserve enough structured information that:
+
+- elementwise and broadcast-style `HFusion` subgraphs can become vectorized
+  `arith` / `math` / `vector` code
+- reductions and softmax-style subgraphs can become vectorized `scf` /
+  `affine` / `vector` loops
+- matrix-like paths can be lowered toward vectorizable `affine` / `scf` /
+  `vector` bodies before final LLVM lowering
+
+The first implementation may still fall back to scalarized math-library calls
+for functions such as `exp2f` when the RVV ISA path lacks a direct vector
+instruction sequence. That fallback is acceptable only under these conditions:
+
+- the surrounding loop structure remains vectorization-friendly
+- the scalarized math call is isolated and explicit
+- the design leaves a clear extension point for future hardware or lowering
+  support of vectorized transcendental operations
+
+This means the plan must treat `exp2f`, `erff`, and similar math ops as
+"vectorization targets with scalar fallback", not as permanently scalar
+operations.
+
 ## Python And QEMU Execution
 
 The runtime goal is:
@@ -241,6 +276,42 @@ Preferred intermediate forms near the backend:
 - `vector.reduction` or equivalent reduction patterns
 - strip-mined loops with explicit vectorized bodies
 
+Additional requirement for transcendental math:
+
+- where RVV has no direct vector instruction sequence for a required operation,
+  keep the surrounding path vectorized and lower only the unsupported math node
+  to a scalar or libm-backed fallback
+- preserve an explicit place in the lowering pipeline where future vectorized
+  implementations of `exp2f`-like operations can be substituted
+
+## Parallel QEMU Execution
+
+In addition to single-kernel single-instance execution, the design must include
+a mechanism for parallel execution across multiple RISCV worker contexts.
+
+The intended direction is:
+
+- identify axes that can be safely partitioned for independent work
+- split accepted kernels or work tiles across multiple RISCV tasks
+- launch multiple `qemu-riscv64` instances concurrently
+- synchronize producer/consumer relationships between those tasks
+- handle data handoff and dependency ordering between instances
+- expose this through the backend/runtime rather than a separate manual flow
+
+This does not mean the first accepted FlashAttention validation must
+immediately demonstrate peak multi-core scaling. It does mean the runtime and
+artifact design must explicitly account for:
+
+- partition metadata
+- task identity
+- shared or transferred buffer layout
+- synchronization points
+- deterministic dependency management across multiple QEMU processes
+
+The plan must therefore treat "multi-instance QEMU execution with task
+partitioning and synchronization" as a required design dimension, not a future
+nice-to-have.
+
 ## Validation Criteria
 
 ### Functional Validation
@@ -251,6 +322,8 @@ The first version passes only if:
 2. Python automatically goes through `qemu-riscv64`
 3. end-to-end execution succeeds
 4. outputs match the host reference within tolerance
+5. the runtime design has an executable path, or a narrowly scoped staged
+   implementation path, for partitioned multi-instance QEMU execution
 
 ### Numerical Validation
 
@@ -281,6 +354,14 @@ Minimum assembly checks:
 
 If the hotspot remains scalar and RVV only appears incidentally, the result is
 not accepted.
+
+Additional structured-lowering validation:
+
+- intermediate IR inspection should show that the RISCV path is capable of
+  producing vector-friendly `arith` / `math` / `scf` / `affine` / `vector`
+  shapes before final LLVM lowering
+- if a math op such as `exp2f` must currently use scalar fallback, the IR and
+  code path must still make that fallback explicit and locally replaceable
 
 ### Environment Preflight
 
@@ -326,24 +407,59 @@ Goal:
 
 - stabilize FlashAttention forward lowering shape
 - ensure the matmul and softmax hotspots become RVV code
+- lower `HIVM` and `HFusion` patterns into vector-friendly upstream dialect
+  structure rather than immediately scalarizing them
+- make unsupported math nodes use explicit scalar or libm fallback while
+  preserving future vectorized substitution points
 
 Deliverables:
 
 - RISCV/RVV-oriented lowering or optimization passes
 - disassembly checks
+- IR-shape checks for vector-friendly `LLVM/arith/math/scf/affine/vector`
+  lowering
 
-### Milestone 4: Official FlashAttention E2E
+### Milestone 4: Partitioned QEMU Runtime
+
+Goal:
+
+- define and implement a backend/runtime mechanism for partitioning work across
+  multiple RISCV tasks
+- run multiple `qemu-riscv64` instances in parallel for partitionable work
+- coordinate inter-task dependencies and data transfer
+
+Deliverables:
+
+- partition metadata format
+- multi-instance launcher path
+- synchronization and dependency handling for partitioned execution
+
+### Milestone 5: Official FlashAttention E2E
 
 Goal:
 
 - integrate the official FlashAttention Triton forward path
 - validate both `causal=False` and `causal=True`
 - capture debug artifacts and validation output
+- connect hotspot vectorization expectations to the official kernel path
 
 Deliverables:
 
 - end-to-end Python validation script
 - assembly and numerical validation records
+
+### Milestone 6: Multi-Instance FlashAttention Extension
+
+Goal:
+
+- apply the partitioned runtime path to accepted FlashAttention work partitioning
+- validate correctness of dependency-aware multi-instance execution
+
+Deliverables:
+
+- partitioned FlashAttention execution path
+- synchronization validation
+- multi-instance artifact and trace records
 
 ## Risks
 
@@ -356,6 +472,12 @@ Main risks:
   needs careful ABI and buffer handling
 - some AscendNPU-IR passes may carry implicit Ascend-target assumptions
 - a standalone LLVM may drift from the AscendNPU-IR patch stack
+- structured vector lowering may fail to preserve enough information if
+  scalarization happens too early
+- transcendental math may become the main blocker for visible RVV coverage in
+  softmax-like regions
+- multi-instance QEMU execution adds synchronization, buffer-ownership, and
+  deterministic ordering complexity
 
 Default handling:
 
@@ -374,6 +496,9 @@ covering:
 - pass retention and pass disabling decisions
 - Python runtime to QEMU integration points
 - RVV hotspot checks
+- structured vector-lowering checkpoints for `HIVM` / `HFusion`
+- scalar-fallback policy for vector-unavailable math ops
+- multi-instance QEMU partition and synchronization design
 - local commit boundaries
 
 This file is a draft only. It describes the intended implementation and

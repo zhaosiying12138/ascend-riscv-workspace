@@ -1,85 +1,100 @@
-# RISCV64+RVV FlashAttention Forward Plan
+# RISCV64+RVV FlashAttention Forward And Partitioned Execution Plan
 
 ## Goal Description
 
 Build a first working path that takes the official Triton FlashAttention
 forward kernel from `flash_attn/flash_attn_triton.py`, lowers it through
-`triton-ascend` and `AscendNPU-IR`, explicitly passes through `HIVM`, generates
-`RISCV64` code with the `V` extension, and runs it transparently through
-`qemu-riscv64` from Python.
+`triton-ascend` and `AscendNPU-IR`, explicitly passes through `HIVM`, and
+produces a `RISCV64` backend with the `V` extension that can:
 
-The first delivery is intentionally narrow:
+- run transparently through `qemu-riscv64` from Python
+- show meaningful RVV code generation in FlashAttention hotspots
+- preserve a vector-friendly lowering path through upstream dialects
+- support future vectorized transcendental math lowering with scalar/libm
+  fallback only where hardware support is currently absent
+- provide a partitioned execution mechanism that can launch multiple
+  `qemu-riscv64` instances, synchronize them, and move dependency data between
+  them
 
-- forward only
-- official FlashAttention Triton source only
-- explicit `HIVM` in the lowering path
-- automatic `qemu-riscv64` execution from the backend/runtime
-- RVV-visible code generation in FlashAttention hot paths
-- validation on:
-  - `B=1`
-  - `H=2`
-  - `Sq=Sk=128`
-  - `D=64`
-  - `dtype=fp16`
-  - `bias=None`
-  - `causal=False`
-  - `causal=True`
+The first delivery remains forward only and uses the official FlashAttention
+Triton source unchanged as the kernel source of truth.
 
 ## Acceptance Criteria
 
 Following TDD philosophy, each criterion includes positive and negative tests for deterministic verification.
 
-- AC-1: The lowering path from the official FlashAttention Triton forward kernel to `HIVM` and then to RISCV64 LLVM IR is implemented and reproducible.
+- AC-1: The official FlashAttention forward lowering path reaches `HIVM`, then reaches RISCV64 LLVM IR and ELF through the `triton-ascend -> AscendNPU-IR` path.
   - Positive Tests (expected to PASS):
-    - A driver command can import the official FlashAttention Triton forward kernel and emit `TTIR`.
-    - The same kernel can emit `HIVM` as a stable intermediate artifact.
-    - The resulting `HIVM` can be consumed by the `AscendNPU-IR` CPU-runner style lowering path and lowered to LLVM IR with a RISCV64 triple and RVV feature string.
-    - Artifact emission produces at least `ttir.mlir`, `hivm.mlir`, `llvm.mlir`, `llvm.ll`, `kernel.s`, `kernel.o`, `kernel.elf`, and `metadata.json`.
+    - The official FlashAttention forward kernel emits `TTIR`.
+    - The same path emits `HIVM` as an explicit artifact.
+    - The emitted `HIVM` is lowered by `AscendNPU-IR` to LLVM dialect MLIR and LLVM IR carrying `riscv64-unknown-linux-gnu`, `target-cpu`, `target-features`, and `target-abi`.
+    - The backend can generate `kernel.s`, `kernel.o`, and `kernel.elf` for a minimal accepted kernel path.
   - Negative Tests (expected to FAIL):
-    - The pipeline skips `HIVM` and lowers directly from Triton IR to LLVM IR.
-    - The pipeline requires the Ascend NPU binary generation path or CANN-only runtime components to continue.
-    - The generated LLVM IR has a non-RISCV triple or does not carry RVV-related target features.
+    - The path bypasses `HIVM`.
+    - The path requires the Ascend NPU binary generation flow to continue.
+    - The generated LLVM IR or ELF path lacks RISCV64 triple and RVV target metadata.
 
-- AC-2: Python execution of the official FlashAttention forward path automatically routes through `qemu-riscv64` without requiring a new user-facing API.
+- AC-2: The RISCV64 path preserves a vector-friendly upstream lowering shape instead of scalarizing too early.
   - Positive Tests (expected to PASS):
-    - The official Python entry path can trigger compilation and execution through the RISCV64+QEMU backend mode.
-    - The runtime can invoke `qemu-riscv64`, pass input buffers to a guest-side wrapper, and recover outputs back into Python.
-    - Re-running the same kernel shape can reuse cached artifacts instead of recompiling every time.
+    - `HIVM` / `HFusion` patterns lower into a pipeline built from upstream `LLVM`, `arith`, `math`, `scf`, `affine`, and `vector` dialects.
+    - Intermediate IR inspection can show vector-friendly structure for accepted hotspot paths.
+    - Unsupported transcendental math such as `exp2f` can be isolated behind scalar/libm fallback without forcing surrounding loops to become permanently scalar.
   - Negative Tests (expected to FAIL):
-    - The user must manually launch `qemu-riscv64` outside the backend/runtime flow.
-    - The path requires guest-side Python to run the kernel.
-    - The path only emits an ELF binary but does not actually execute it from the Python-triggered flow.
+    - The RISCV path scalarizes `HIVM` / `HFusion` patterns immediately into plain scalar loops with no vector-friendly structure left.
+    - Unsupported math ops force the entire hotspot path to remain scalar.
+    - The implementation treats scalar libm fallback as the final design rather than a temporary substitution point for future vectorized math lowering.
 
-- AC-3: The generated FlashAttention hotspot code uses RVV in a meaningful way, not just incidentally.
+- AC-3: The generated FlashAttention hotspot code uses RVV in a meaningful and reproducible way.
   - Positive Tests (expected to PASS):
-    - The generated assembly or disassembly for the FlashAttention hotspot includes `vsetvli`.
-    - The hotspot includes vector loads and stores for the main data path.
-    - The hotspot includes vector arithmetic for the `QK`/`PV` matmul path and vectorized reduction-style code for the softmax path.
-    - A dedicated RVV inspection check can detect these required instruction patterns in the expected hotspot symbols.
+    - FlashAttention hotspot symbols include `vsetvli`.
+    - The hotspot includes vector loads and stores.
+    - The hotspot includes vector arithmetic in `QK` / `PV` paths and vectorized reduction-style code in softmax-related paths.
+    - RVV checks are symbol-scoped and fail if only scalar loops remain.
   - Negative Tests (expected to FAIL):
-    - Only scalar loops appear in the hotspot while RVV instructions occur elsewhere incidentally.
-    - RVV instructions appear only in setup code and not in the core matmul or softmax loops.
-    - The lowering relies entirely on accidental backend auto-vectorization and cannot reproduce RVV hotspot generation across rebuilds.
+    - RVV instructions appear only in helper code or unrelated symbols.
+    - Only scalar `flw` / `fadd.s` / `fsw` style loops appear in the FlashAttention hotspot.
+    - RVV generation depends on accidental non-reproducible backend behavior.
 
-- AC-4: The first end-to-end numerical validation for the official FlashAttention forward path passes on the fixed acceptance shapes.
+- AC-4: Python execution of the official FlashAttention forward path automatically routes through `qemu-riscv64`.
   - Positive Tests (expected to PASS):
-    - `bias=None`, `causal=False`, `fp16`, `B=1`, `H=2`, `S=128`, `D=64` matches a host reference within the agreed tolerance.
-    - `bias=None`, `causal=True`, `fp16`, `B=1`, `H=2`, `S=128`, `D=64` matches a host reference within the agreed tolerance.
-    - Validation records `max_abs_err` and `max_rel_err` for each accepted case.
+    - The public Python path keeps using the official FlashAttention Triton kernel.
+    - The backend/runtime transparently compiles and runs through `qemu-riscv64`.
+    - Cached artifacts can be reused for repeated accepted shapes.
   - Negative Tests (expected to FAIL):
-    - The path only validates on a simplified toy kernel and not on the official FlashAttention forward implementation.
-    - The path changes the FlashAttention kernel source instead of using the official file as the kernel source of truth.
-    - The result is accepted without a numerical comparison against a host reference.
+    - The user must manually invoke QEMU.
+    - The path depends on guest-side Python.
+    - The path only emits artifacts and never actually executes them from Python.
 
-- AC-5: The implementation remains narrowly scoped to the first delivery and does not silently expand to unsupported features.
+- AC-5: The fixed forward acceptance matrix is numerically validated end to end.
   - Positive Tests (expected to PASS):
-    - Backward is explicitly out of scope in the first implementation.
-    - Autotune is not required for the first accepted path.
-    - The first accepted path is limited to the fixed forward validation matrix and can clearly reject unsupported extensions.
+    - `bias=None`, `causal=False`, `fp16`, `B=1`, `H=2`, `S=128`, `D=64` matches a host reference within tolerance.
+    - `bias=None`, `causal=True`, `fp16`, `B=1`, `H=2`, `S=128`, `D=64` matches a host reference within tolerance.
+    - Validation records `max_abs_err` and `max_rel_err` under `artifacts/`.
   - Negative Tests (expected to FAIL):
-    - The implementation claims support for backward without dedicated lowering, runtime wiring, and validation.
-    - The implementation broadens scope to arbitrary FlashAttention configurations without preserving the fixed acceptance path.
-    - The implementation depends on unrelated performance features before the first end-to-end path works.
+    - Validation is performed only on toy kernels.
+    - The official kernel file is modified instead of used as-is.
+    - Numerical success is claimed without host reference comparison.
+
+- AC-6: A partitioned multi-instance QEMU execution mechanism exists in the backend/runtime design and implementation path.
+  - Positive Tests (expected to PASS):
+    - The runtime can describe partition metadata for parallelizable axes.
+    - Multiple `qemu-riscv64` instances can be launched concurrently for partitioned work.
+    - There is a concrete synchronization and dependency-handoff mechanism between instances.
+    - The implementation can reject unsupported partition graphs deterministically.
+  - Negative Tests (expected to FAIL):
+    - Partitioned execution is left as a vague future idea with no artifact, metadata, or launcher representation.
+    - Parallel execution is faked by serially running slices without dependency handling.
+    - Inter-instance dependencies are ignored or handled only manually outside the backend/runtime.
+
+- AC-7: Scope remains disciplined for the first delivery.
+  - Positive Tests (expected to PASS):
+    - Backward remains out of scope.
+    - The first accepted path remains forward only.
+    - Unsupported modes are explicitly rejected rather than silently accepted.
+  - Negative Tests (expected to FAIL):
+    - The implementation claims full backward support.
+    - The implementation silently broadens accepted configurations without lowering and validation.
+    - The implementation declares completion with scalar-only hotspot code or without partition-aware runtime design.
 
 ## Path Boundaries
 
@@ -89,43 +104,42 @@ Path boundaries define the acceptable range of implementation quality and choice
 
 The implementation:
 
-- clones any required upstream repositories into the workspace
-- builds or installs the missing local toolchain pieces needed for RISCV64+RVV
-- preserves the official FlashAttention Triton source as the kernel source of truth
-- adds a transparent RISCV64+QEMU execution mode in `triton-ascend`
-- reuses `AscendNPU-IR` as the explicit owner of the `HIVM -> upstream -> LLVM` lowering path
+- clones and builds any required upstream repositories locally
+- uses project-pinned LLVM baselines where possible and minimal workspace fallbacks where necessary
+- preserves the official FlashAttention Triton source unchanged
 - emits full intermediate and final artifacts
-- adds deterministic RVV hotspot checks
-- validates both fixed forward acceptance configurations end to end
-
-This is the most complete acceptable first version. It still stays within the forward-only scope and does not require backward, guest Python, or broad performance benchmarking.
+- supports transparent `qemu-riscv64` execution from Python
+- lowers `HIVM` / `HFusion` into vector-friendly upstream dialect structure
+- emits RVV-visible hotspot code
+- includes a working partitioned multi-instance QEMU runtime mechanism
+- validates both accepted FlashAttention forward configurations end to end
 
 ### Lower Bound (Minimum Acceptable Scope)
 
 The implementation:
 
-- uses the official FlashAttention forward Triton kernel
-- produces `TTIR`, `HIVM`, LLVM IR, and a runnable RISCV64 ELF
-- runs that ELF automatically through `qemu-riscv64` from the Python-triggered backend flow
-- validates at least the fixed non-causal forward acceptance case numerically
-- proves RVV use in the core hotspot with deterministic disassembly checks
-
-This is the least acceptable implementation. A version that only lowers to IR, only emits ELF, or only runs a toy kernel is below the lower bound.
+- uses the official FlashAttention forward kernel
+- emits `TTIR`, `HIVM`, LLVM IR, assembly, object, and ELF
+- routes accepted execution through QEMU from the backend
+- proves that the lowering path can preserve vector-friendly IR shape
+- proves that at least one real RISCV64 path reaches RVV code generation for the accepted hotspot direction
+- includes a concrete partition metadata and launcher design with at least one executable multi-instance mechanism on a narrow accepted path
 
 ### Allowed Choices
 
 - Can use:
-  - additional local clones such as `llvm-project`, `qemu`, `triton`, `torch-mlir`, or `riscv-gnu-toolchain`
-  - local installation of missing toolchain dependencies
-  - targeted FlashAttention-specific lowering patterns for the forward hotspot
-  - `AscendNPU-IR` CPU-runner and `HIVM -> upstream` infrastructure as the generic lowering backbone
-  - artifact caching and debug dumps
+  - pinned LLVM trees from the Ascend projects
+  - standalone LLVM builds when specific tools are missing from the pinned build output
+  - targeted FlashAttention-specific lowering patterns
+  - scalar or libm fallback for unsupported vector transcendental ops
+  - additional launcher metadata and guest-wrapper ABI evolution
+  - multiple concurrent `qemu-riscv64` processes for partitioned execution
 - Cannot use:
-  - replacing the official FlashAttention Triton kernel with a rewritten local kernel
+  - rewriting the official FlashAttention Triton kernel into a local replacement
   - skipping `HIVM`
-  - relying on the Ascend NPU binary generation path for the first accepted RISCV64 path
-  - requiring manual out-of-band QEMU invocation by the user
-  - declaring success based on scalar code generation without RVV hotspot evidence
+  - relying on the Ascend NPU binary generation path for the first RISCV64 acceptance path
+  - manual out-of-band orchestration as the only way to run or synchronize partitioned tasks
+  - accepting scalar-only hotspot code as RVV success
 
 ## Feasibility Hints and Suggestions
 
@@ -133,78 +147,80 @@ This is the least acceptable implementation. A version that only lowers to IR, o
 
 ### Conceptual Approach
 
-One viable implementation path is:
+One viable path is:
 
-1. Add a RISCV64-oriented CPU backend mode in `triton-ascend`.
-2. Keep `make_ttir` and the Triton front-end pieces intact.
-3. Add a stable stop point that emits `HIVM`.
-4. Hand the `HIVM` output to `AscendNPU-IR` and reuse the existing `HIVM -> upstream` and CPU-runner lowering path.
-5. Attach RISCV64 triple, ABI, CPU, and RVV features late enough that the generic lowering still works but early enough that LLVM code generation is deterministic.
-6. Add targeted RVV-friendly reshaping or lowering for the FlashAttention forward hotspot so that:
-   - `QK` and `PV` map toward vectorized matmul-style loops
-   - softmax reductions map toward vectorized reduction-style loops
-7. Extend the runtime launcher so a Python call to the official kernel transparently compiles and invokes a `qemu-riscv64` guest wrapper.
-8. Validate numerics and inspect generated assembly for hotspot RVV patterns.
+1. Keep the Triton front-end and `TTIR` emission intact.
+2. Stabilize `TTIR -> HIVM`.
+3. Reuse `AscendNPU-IR` as the explicit `HIVM` consumer.
+4. For RISCV64+RVV, delay scalarization and preserve vector-friendly structure through `arith`, `math`, `scf`, `affine`, and `vector`.
+5. For unsupported math such as `exp2f`, lower the local node to scalar/libm while keeping surrounding vectorizable structure intact.
+6. Generate RISCV64 LLVM IR with explicit target triple, CPU, features, and ABI.
+7. Produce assembly, object, and ELF, then execute through transparent QEMU launcher paths.
+8. Add a partition metadata model and multi-instance launcher path for parallelizable axes.
+9. Validate official FlashAttention forward numerics and RVV hotspot evidence.
 
 ### Relevant References
 
-Expected code locations after the upstream repositories are cloned:
-
-- `triton-ascend/third_party/ascend/backend/compiler.py` - existing CPU and NPU stage wiring
-- `triton-ascend/python/triton/compiler/compiler.py` - compiled kernel construction and launcher integration
-- `AscendNPU-IR/bishengir/lib/ExecutionEngine/ExecutionEnginePipelines.cpp` - CPU-runner lowering pipeline
-- `AscendNPU-IR/bishengir/lib/ExecutionEngine/ConvertHIVMToUpstream.cpp` - `HIVM -> upstream` conversion
-- `flash-attention/flash_attn/flash_attn_triton.py` - official FlashAttention Triton forward kernel source
+- `/home/zhaosiying/codebase/compiler/ascend-riscv/triton-ascend/third_party/ascend/backend/compiler.py` - Triton backend stage wiring
+- `/home/zhaosiying/codebase/compiler/ascend-riscv/triton-ascend/third_party/ascend/backend/utils.py` - LLVM / MLIR / BiShengIR tool discovery
+- `/home/zhaosiying/codebase/compiler/ascend-riscv/triton-ascend/third_party/ascend/backend/cpu_driver.py` - guest wrapper, ELF, and QEMU launcher logic
+- `/home/zhaosiying/codebase/compiler/ascend-riscv/AscendNPU-IR/bishengir/lib/ExecutionEngine/ExecutionEnginePipelines.cpp` - CPU-runner lowering pipeline
+- `/home/zhaosiying/codebase/compiler/ascend-riscv/AscendNPU-IR/tools/hivm_to_llvm.py` - source-level HIVM handoff tool
+- `/home/zhaosiying/codebase/compiler/ascend-riscv/flash-attention/flash_attn/flash_attn_triton.py` - official FlashAttention Triton kernel source
 
 ## Dependencies and Sequence
 
 ### Milestones
 
-1. Workspace and Toolchain Foundation
-   - Phase A: clone required upstream repositories into the local workspace
-   - Phase B: determine whether the vendored `llvm-project` inside `AscendNPU-IR` is sufficient or whether a standalone `llvm-project` clone is required
-   - Phase C: ensure the local environment has a usable RISCV64 toolchain, `qemu-riscv64`, LLVM tools, and MLIR ExecutionEngine support
+1. Toolchain And Workspace Baseline
+   - Phase A: pin the Ascend-recommended LLVM source of truth
+   - Phase B: make the required MLIR / LLVM / BiShengIR / RISCV tools available in the workspace
+   - Phase C: prove `HIVM -> LLVM IR` with RISCV target metadata
 
-2. Triton-Ascend RISCV64+QEMU Backend Wiring
-   - Phase A: add a RISCV64 CPU backend mode and target options
-   - Phase B: emit `TTIR`, `HIVM`, LLVM, object, ELF, and metadata artifacts
-   - Phase C: extend the launcher/runtime path so Python-triggered execution can transparently invoke `qemu-riscv64`
+2. Triton RISCV Backend Tool Discovery And Artifact Flow
+   - Phase A: ensure Triton finds the pinned workspace tools by default
+   - Phase B: emit `TTIR`, `HIVM`, LLVM MLIR, LLVM IR, asm, object, ELF, and metadata artifacts
+   - Phase C: keep the handoff kernel-only where appropriate
 
-3. AscendNPU-IR HIVM To RISCV64 Lowering
-   - Phase A: reuse `HIVM -> upstream` and CPU-runner lowering as the generic path
-   - Phase B: bypass or disable Ascend NPU-only binary generation and runtime-dependent passes
-   - Phase C: attach RISCV64 target information and add RVV-oriented lowering or canonicalization where needed
+3. Structured Vector Lowering
+   - Phase A: transform `HIVM` / `HFusion` into vector-friendly upstream IR shapes
+   - Phase B: isolate scalar/libm fallback for unsupported transcendental math
+   - Phase C: prove RVV-visible code generation on narrow accepted kernels
 
-4. FlashAttention Forward Integration
-   - Phase A: drive the official `flash_attn_triton.py` forward kernel through the new lowering path
-   - Phase B: implement fixed-shape host reference generation and result comparison
-   - Phase C: add RVV disassembly checks for the expected hotspot symbols
+4. QEMU Runtime And Partition Metadata
+   - Phase A: stabilize single-instance QEMU launcher behavior
+   - Phase B: define partition metadata for split execution
+   - Phase C: implement multi-instance QEMU execution and synchronization primitives
 
-5. First End-To-End Validation
-   - Phase A: validate the fixed non-causal forward configuration
-   - Phase B: validate the fixed causal forward configuration
-   - Phase C: record artifacts, errors, and RVV evidence for both accepted cases
+5. Official FlashAttention Integration
+   - Phase A: drive official forward through the RISCV path
+   - Phase B: enforce accepted-shape scope
+   - Phase C: attach RVV hotspot checks and numerical validation
 
-Milestone 2 depends on Milestone 1. Milestone 3 depends on the artifact and runtime structure introduced in Milestone 2. Milestone 4 depends on Milestones 2 and 3. Milestone 5 depends on all previous milestones.
+6. Partitioned FlashAttention Execution
+   - Phase A: identify safe partition axes
+   - Phase B: launch multiple QEMU instances for partitioned work
+   - Phase C: validate dependency-aware correctness and artifact capture
 
 ## Implementation Notes
 
 ### Code Style Requirements
 
-- Implementation code and comments must NOT contain plan-specific terminology such as "AC-", "Milestone", "Step", "Phase", or similar workflow markers
+- Implementation code and comments must NOT contain plan-specific terminology such as "AC-", "Milestone", "Step", or "Phase"
 - These terms are for plan documentation only, not for the resulting codebase
 - Use descriptive, domain-appropriate naming in code instead
 
 ### Scope Discipline
 
-- Keep the first implementation forward only
-- keep the official FlashAttention Triton file as the source of truth
-- keep `HIVM` explicit in the path
-- keep the user-facing Python invocation simple
-- add RVV checks early so scalar regressions are caught immediately
+- Keep the official FlashAttention Triton file as the source of truth
+- Keep `HIVM` explicit in the lowering path
+- Keep backward out of scope for the first accepted path
+- Keep scalar/libm fallback local and replaceable
+- Treat multi-instance QEMU orchestration as part of the backend/runtime design, not an external manual workflow
 
 ### Validation Discipline
 
-- Do not accept an implementation that only emits IR or only emits ELF
-- Do not accept an implementation that only works for a toy kernel
-- Do not accept an implementation that claims RVV support without hotspot disassembly evidence
+- Do not accept IR-only success
+- Do not accept ELF-only success
+- Do not accept scalar-only hotspot code as RVV success
+- Do not accept partitioned execution claims without concrete launcher, metadata, and synchronization behavior
