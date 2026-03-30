@@ -20,6 +20,7 @@
 #include "bishengir/ExecutionEngine/Passes.h"
 #include "bishengir/Transforms/Passes.h"
 #include "mlir/Conversion/Passes.h"
+#include "mlir/Dialect/Affine/Passes.h"
 #include "mlir/Dialect/Arith/Transforms/Passes.h"
 #include "mlir/Dialect/Bufferization/Pipelines/Passes.h"
 #include "mlir/Dialect/Bufferization/Transforms/OneShotAnalysis.h"
@@ -39,6 +40,11 @@ using namespace mlir;
 //===----------------------------------------------------------------------===//
 
 namespace {
+
+bool isRiscvVectorTarget(const execution_engine::CPURunnerPipelineOptions &options) {
+  return StringRef(options.targetTriple).starts_with("riscv64") &&
+         options.targetFeatures.find("+v") != std::string::npos;
+}
 
 class SetLLVMModuleTargetPass
     : public PassWrapper<SetLLVMModuleTargetPass, OperationPass<ModuleOp>> {
@@ -137,14 +143,22 @@ void execution_engine::buildCPURunnerPipeline(
       bufferization::createFinalizingBufferizePass());
   pm.addPass(annotation::createAnnotationLoweringPass());
   pm.addPass(memref::createExpandStridedMetadataPass());
-  pm.addPass(createConvertLinalgToLoopsPass());
+  if (isRiscvVectorTarget(options)) {
+    static constexpr int64_t kRvvVectorSizes[] = {128};
+    pm.addPass(createConvertLinalgToAffineLoopsPass());
+    affine::AffineVectorizeOptions vectorizeOptions;
+    vectorizeOptions.vectorSizes = kRvvVectorSizes;
+    pm.addNestedPass<func::FuncOp>(affine::createAffineVectorize(vectorizeOptions));
+  } else {
+    pm.addPass(createConvertLinalgToLoopsPass());
+  }
   CanonicalizerOptions canonicalizerOpts;
   SmallVector<std::string> disabledPatterns(
       {"ReinterpretCastConstantArgumentFolder"});
   canonicalizerOpts.disabledPatterns = disabledPatterns;
   pm.addPass(bishengir::createExtendedCanonicalizerPass(canonicalizerOpts));
-  pm.addPass(createConvertSCFToCFPass());
   pm.addPass(createLowerAffinePass());
+  pm.addPass(createConvertSCFToCFPass());
   pm.addPass(arith::createArithExpandOpsPass());
   pm.addPass(createConvertVectorToLLVMPass());
   pm.addPass(createConvertMathToLLVMPass());
