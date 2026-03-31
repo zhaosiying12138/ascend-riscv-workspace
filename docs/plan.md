@@ -19,6 +19,28 @@ produces a `RISCV64` backend with the `V` extension that can:
 The first delivery remains forward only and uses the official FlashAttention
 Triton source unchanged as the kernel source of truth.
 
+## Baseline Constraint
+
+The canonical LLVM source baseline for this project is the commit recorded by
+`triton-ascend` itself in
+`/home/zhaosiying/codebase/compiler/ascend-riscv/triton-ascend/cmake/llvm-hash.txt`:
+
+- `b5cc222d7429fe6f18c787f633d5262fac2e676f`
+
+This hash is the required primary starting point for the shared LLVM / MLIR
+toolchain used by both `triton-ascend` and `AscendNPU-IR` in this workspace.
+
+`AscendNPU-IR`'s own pinned LLVM gitlink
+`cd708029e0b2869e80abe31ddb175f7c35361f90` may be used only as a comparison or
+compatibility reference when diagnosing patch drift, but it is not the
+preferred implementation baseline for the final path.
+
+Any divergence from the `triton-ascend` hash must be treated as an explicit,
+documented exception with a concrete compatibility justification. The default
+workflow must not continue by repeatedly repairing mismatches on an unrelated
+LLVM branch when the `triton-ascend`-pinned baseline has not first been used as
+the primary toolchain source of truth.
+
 ## Acceptance Criteria
 
 Following TDD philosophy, each criterion includes positive and negative tests for deterministic verification.
@@ -128,7 +150,8 @@ The implementation:
 ### Allowed Choices
 
 - Can use:
-  - pinned LLVM trees from the Ascend projects
+  - the LLVM baseline pinned by `triton-ascend` as the primary shared baseline
+  - `AscendNPU-IR`'s pinned LLVM tree only as a comparison or compatibility reference
   - standalone LLVM builds when specific tools are missing from the pinned build output
   - targeted FlashAttention-specific lowering patterns
   - scalar or libm fallback for unsupported vector transcendental ops
@@ -173,7 +196,7 @@ One viable path is:
 ### Milestones
 
 1. Toolchain And Workspace Baseline
-   - Phase A: pin the Ascend-recommended LLVM source of truth
+   - Phase A: use `triton-ascend/cmake/llvm-hash.txt` as the LLVM source of truth
    - Phase B: make the required MLIR / LLVM / BiShengIR / RISCV tools available in the workspace
    - Phase C: prove `HIVM -> LLVM IR` with RISCV target metadata
 
