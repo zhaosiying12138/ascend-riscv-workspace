@@ -1,8 +1,8 @@
 diff --git a/mlir/include/mlir/Dialect/Bufferization/IR/BufferizableOpInterface.h b/mlir/include/mlir/Dialect/Bufferization/IR/BufferizableOpInterface.h
-index 2fda091e412a..4e27612d9fdd 100644
+index d19687ec9a..3db3df5e83 100644
 --- a/mlir/include/mlir/Dialect/Bufferization/IR/BufferizableOpInterface.h
 +++ b/mlir/include/mlir/Dialect/Bufferization/IR/BufferizableOpInterface.h
-@@ -60,7 +60,8 @@ struct AliasingValue {
+@@ -61,7 +61,8 @@ struct AliasingValue {
    bool isDefinite;
  };
  
@@ -12,16 +12,16 @@ index 2fda091e412a..4e27612d9fdd 100644
  public:
    /// Create an empty list of aliases.
    AliasList() = default;
-@@ -259,7 +260,7 @@ struct BufferizationOptions {
+@@ -260,7 +261,7 @@ struct BufferizationOptions {
    /// Initializer function for analysis state.
    using AnalysisStateInitFn = std::function<void(AnalysisState &)>;
    /// Tensor -> MemRef type converter.
 -  /// Parameters: Value, memory space, func op, bufferization options
 +  /// Parameters: tensor type, memory space, func op, bufferization options
-   using FunctionArgTypeConverterFn =
-       std::function<BaseMemRefType(TensorType, Attribute memorySpace,
-                                    func::FuncOp, const BufferizationOptions &)>;
-@@ -344,9 +345,9 @@ struct BufferizationOptions {
+   using FunctionArgTypeConverterFn = std::function<BaseMemRefType(
+       TensorType, Attribute memorySpace, FunctionOpInterface,
+       const BufferizationOptions &)>;
+@@ -345,9 +346,9 @@ struct BufferizationOptions {
    void setFunctionBoundaryTypeConversion(LayoutMapOption layoutMapOption);
  
    /// Type converter from tensors to memrefs. This type converter is used to
@@ -35,7 +35,7 @@ index 2fda091e412a..4e27612d9fdd 100644
    /// If `bufferizeFunctionBoundaries` is not set, this function isn't used.
    FunctionArgTypeConverterFn functionArgTypeConverterFn = nullptr;
 diff --git a/mlir/lib/Dialect/Bufferization/Transforms/FuncBufferizableOpInterfaceImpl.cpp b/mlir/lib/Dialect/Bufferization/Transforms/FuncBufferizableOpInterfaceImpl.cpp
-index 053ea7935260..eea7a6fafd1a 100644
+index 9749a71f35..9f2ca77db3 100644
 --- a/mlir/lib/Dialect/Bufferization/Transforms/FuncBufferizableOpInterfaceImpl.cpp
 +++ b/mlir/lib/Dialect/Bufferization/Transforms/FuncBufferizableOpInterfaceImpl.cpp
 @@ -82,7 +82,8 @@ getBufferizedFunctionArgType(FuncOp funcOp, int64_t index,
@@ -48,7 +48,7 @@ index 053ea7935260..eea7a6fafd1a 100644
    if (!sym)
      return nullptr;
    return dyn_cast_or_null<FuncOp>(
-@@ -389,11 +390,11 @@ struct FuncOpInterface
+@@ -392,11 +393,11 @@ struct FuncOpInterface
      auto funcOp = cast<FuncOp>(op);
      FunctionType funcType = funcOp.getFunctionType();
  
@@ -62,7 +62,7 @@ index 053ea7935260..eea7a6fafd1a 100644
          argTypes.push_back(
              getBufferizedFunctionArgType(funcOp, it.index(), options));
          continue;
-@@ -401,24 +402,33 @@ struct FuncOpInterface
+@@ -404,24 +405,33 @@ struct FuncOpInterface
        argTypes.push_back(argType);
      }
  
@@ -106,7 +106,7 @@ index 053ea7935260..eea7a6fafd1a 100644
      Location loc = returnOp.getLoc();
  
      // 1. Bufferize every block.
-@@ -427,10 +437,10 @@ struct FuncOpInterface
+@@ -430,10 +440,10 @@ struct FuncOpInterface
                                                          options)))
          return failure();
  
@@ -116,11 +116,11 @@ index 053ea7935260..eea7a6fafd1a 100644
 -    for (OpOperand &returnOperand : returnOp->getOpOperands()) {
 -      Value returnVal = returnOperand.get();
 +    for (auto [returnVal, bufferizedType] :
-+         llvm::zip_equal(returnOp->getOperands(), retTypes)) {
++         llvm::zip_equal(returnOp.getOperands(), retTypes)) {
        auto tensorType = dyn_cast<TensorType>(returnVal.getType());
        rewriter.setInsertionPoint(returnOp);
  
-@@ -440,23 +450,17 @@ struct FuncOpInterface
+@@ -443,22 +453,17 @@ struct FuncOpInterface
          continue;
        }
  
@@ -142,14 +142,13 @@ index 053ea7935260..eea7a6fafd1a 100644
 -    // 4. Rewrite the FuncOp type to buffer form.
 -    funcOp.setType(FunctionType::get(op->getContext(), argTypes,
 -                                     ValueRange(returnValues).getTypes()));
--
 +    // 3. Set the new function type.
 +    funcOp.setType(newFuncType);
+ 
      return success();
    }
- 
 diff --git a/mlir/test/Dialect/Bufferization/Transforms/one-shot-module-bufferize-invalid.mlir b/mlir/test/Dialect/Bufferization/Transforms/one-shot-module-bufferize-invalid.mlir
-index ee0f71f668dc..2829eafb7c1c 100644
+index ee0f71f668..2829eafb7c 100644
 --- a/mlir/test/Dialect/Bufferization/Transforms/one-shot-module-bufferize-invalid.mlir
 +++ b/mlir/test/Dialect/Bufferization/Transforms/one-shot-module-bufferize-invalid.mlir
 @@ -1,11 +1,5 @@
@@ -183,7 +182,7 @@ index ee0f71f668dc..2829eafb7c1c 100644
                                          %idx2 : index) -> f32 {
    %1 = bufferization.alloc_tensor(%idx) : tensor<?xf32>
 diff --git a/mlir/test/Dialect/Bufferization/Transforms/one-shot-module-bufferize.mlir b/mlir/test/Dialect/Bufferization/Transforms/one-shot-module-bufferize.mlir
-index 0248afb11f16..4c62cc046508 100644
+index 0d5224514e..d31b43477b 100644
 --- a/mlir/test/Dialect/Bufferization/Transforms/one-shot-module-bufferize.mlir
 +++ b/mlir/test/Dialect/Bufferization/Transforms/one-shot-module-bufferize.mlir
 @@ -42,6 +42,21 @@ func.func private @external_func_with_return_val(tensor<4xi32>) -> f32
