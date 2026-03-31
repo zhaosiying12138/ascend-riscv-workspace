@@ -11,7 +11,7 @@ index dc5579439e..ea7cf71faf 100644
 +
  #endif
 diff --git a/mlir/include/mlir/Conversion/LLVMCommon/LoweringOptions.h b/mlir/include/mlir/Conversion/LLVMCommon/LoweringOptions.h
-index c94892fd4f..09bc688ec4 100644
+index c94892fd4f..e2a3319399 100644
 --- a/mlir/include/mlir/Conversion/LLVMCommon/LoweringOptions.h
 +++ b/mlir/include/mlir/Conversion/LLVMCommon/LoweringOptions.h
 @@ -14,6 +14,7 @@
@@ -28,7 +28,7 @@ index c94892fd4f..09bc688ec4 100644
  
 +#if BSPUB_DAVINCI_BISHENGIR
 +  /// If true, only function arguments/results with `llvm.bareptr` attribute
-+  /// will be converted according to the bare ptr calling convention.
++  /// use the bare pointer calling convention.
 +  ///
 +  /// This option can only be used if `useBarePtrCallConv` is false.
 +  bool onDemandBarePtrCallConv = false;
@@ -38,7 +38,7 @@ index c94892fd4f..09bc688ec4 100644
      /// Use malloc for heap allocations.
      Malloc,
 diff --git a/mlir/include/mlir/Conversion/LLVMCommon/TypeConverter.h b/mlir/include/mlir/Conversion/LLVMCommon/TypeConverter.h
-index e228229302..684288853e 100644
+index d79b90f840..a297a32474 100644
 --- a/mlir/include/mlir/Conversion/LLVMCommon/TypeConverter.h
 +++ b/mlir/include/mlir/Conversion/LLVMCommon/TypeConverter.h
 @@ -14,6 +14,7 @@
@@ -49,23 +49,19 @@ index e228229302..684288853e 100644
  #include "mlir/Conversion/LLVMCommon/LoweringOptions.h"
  #include "mlir/IR/BuiltinTypes.h"
  #include "mlir/Transforms/DialectConversion.h"
-@@ -57,6 +58,23 @@ public:
-                                 bool useBarePtrCallConv,
-                                 SignatureConversion &result) const;
+@@ -70,6 +71,19 @@ public:
+                                 SmallVectorImpl<std::optional<NamedAttribute>>
+                                     &byValRefNonPtrAttrs) const;
  
 +#if BSPUB_DAVINCI_BISHENGIR
-+  /// Convert a function type. The arguments and results are converted one by
-+  /// one and results are packed into a wrapped LLVM IR structure type. `result`
-+  /// is populated with argument mapping.
-+  ///
-+  /// \param useBarePtrCallConvForArguments To control whether each argument is
-+  ///   converted with the bare ptr calling convention.
-+  /// \param useBarePtrCallConvForAllResults To control whether all results are
-+  ///   converted with the bare ptr calling convention.
++  /// Convert a function signature while selecting the bare pointer calling
++  /// convention on a per-argument basis.
 +  virtual Type convertFunctionSignature(
-+      FunctionType funcTy, bool isVariadic,
++      FunctionOpInterface funcOp, bool isVariadic,
 +      const SmallVector<bool> &useBarePtrCallConvForArguments,
-+      bool useBarePtrCallConvForAllResults, SignatureConversion &result) const {
++      bool useBarePtrCallConvForAllResults, SignatureConversion &result,
++      SmallVectorImpl<std::optional<NamedAttribute>> &byValRefNonPtrAttrs)
++      const {
 +    llvm_unreachable("not implemented.");
 +  }
 +#endif
@@ -74,7 +70,7 @@ index e228229302..684288853e 100644
    /// LLVM-compatible type. In particular, if more than one value is returned,
    /// create an LLVM dialect structure type with elements that correspond to
 diff --git a/mlir/lib/Conversion/FuncToLLVM/FuncToLLVM.cpp b/mlir/lib/Conversion/FuncToLLVM/FuncToLLVM.cpp
-index 059acb2177..9cb9353e81 100644
+index 27c43e0daa..9aa5ecb1b7 100644
 --- a/mlir/lib/Conversion/FuncToLLVM/FuncToLLVM.cpp
 +++ b/mlir/lib/Conversion/FuncToLLVM/FuncToLLVM.cpp
 @@ -14,6 +14,7 @@
@@ -114,36 +110,117 @@ index 059acb2177..9cb9353e81 100644
  /// Only retain those attributes that are not constructed by
  /// `LLVMFuncOp::build`.
  static void filterFuncAttributes(FunctionOpInterface func,
-@@ -281,9 +304,24 @@ mlir::convertFuncOpToLLVMFuncOp(FunctionOpInterface funcOp,
-   // LLVMTypeConverter provided to this legalization pattern.
-   auto varargsAttr = funcOp->getAttrOfType<BoolAttr>(varargsAttrName);
+@@ -316,10 +339,26 @@ mlir::convertFuncOpToLLVMFuncOp(FunctionOpInterface funcOp,
+   // overriden with an LLVM pointer type for later processing.
+   SmallVector<std::optional<NamedAttribute>> byValRefNonPtrAttrs;
    TypeConverter::SignatureConversion result(funcOp.getNumArguments());
 +#if BSPUB_DAVINCI_BISHENGIR
 +  Type llvmType;
-+  if (!converter.getOptions().onDemandBarePtrCallConv)
++  if (!converter.getOptions().onDemandBarePtrCallConv) {
 +    llvmType = converter.convertFunctionSignature(
-+        funcTy, varargsAttr && varargsAttr.getValue(),
-+        shouldUseBarePtrCallConv(funcOp, &converter), result);
-+  else
++        funcOp, varargsAttr && varargsAttr.getValue(),
++        shouldUseBarePtrCallConv(funcOp, &converter), result,
++        byValRefNonPtrAttrs);
++  } else {
 +    llvmType = converter.convertFunctionSignature(
-+        funcTy, varargsAttr && varargsAttr.getValue(),
-+        /*useBarePtrCallConvForArguments=*/
++        funcOp, varargsAttr && varargsAttr.getValue(),
 +        inputArgumentsShouldUseBarePtrCallConv(funcOp, &converter),
-+        /*useBarePtrCallConvForAllResults=*/
-+        shouldUseBarePtrCallConv(funcOp, &converter), result);
++        shouldUseBarePtrCallConv(funcOp, &converter), result,
++        byValRefNonPtrAttrs);
++  }
 +#else
    auto llvmType = converter.convertFunctionSignature(
-       funcTy, varargsAttr && varargsAttr.getValue(),
-       shouldUseBarePtrCallConv(funcOp, &converter), result);
+       funcOp, varargsAttr && varargsAttr.getValue(),
+       shouldUseBarePtrCallConv(funcOp, &converter), result,
+       byValRefNonPtrAttrs);
 +#endif
    if (!llvmType)
      return rewriter.notifyMatchFailure(funcOp, "signature conversion failed");
  
+diff --git a/mlir/lib/Conversion/LLVMCommon/TypeConverter.cpp b/mlir/lib/Conversion/LLVMCommon/TypeConverter.cpp
+index 5a92fa839e..94e7877f9c 100644
+--- a/mlir/lib/Conversion/LLVMCommon/TypeConverter.cpp
++++ b/mlir/lib/Conversion/LLVMCommon/TypeConverter.cpp
+@@ -305,15 +305,19 @@ filterByValRefArgAttrs(FunctionOpInterface funcOp,
+ // with LLVM pointers. `llvm.byval` and `llvm.byref` arguments that were already
+ // converted to LLVM pointer types are removed from 'byValRefNonPtrAttrs`.
+ Type LLVMTypeConverter::convertFunctionSignatureImpl(
+-    FunctionType funcTy, bool isVariadic, bool useBarePtrCallConv,
++    FunctionType funcTy, bool isVariadic, bool useBarePtrCallConvForAllResults,
++    ArrayRef<bool> useBarePtrCallConvForArguments,
+     LLVMTypeConverter::SignatureConversion &result,
+     SmallVectorImpl<std::optional<NamedAttribute>> *byValRefNonPtrAttrs) const {
+-  // Select the argument converter depending on the calling convention.
+-  useBarePtrCallConv = useBarePtrCallConv || options.useBarePtrCallConv;
+-  auto funcArgConverter = useBarePtrCallConv ? barePtrFuncArgTypeConverter
+-                                             : structFuncArgTypeConverter;
+   // Convert argument types one by one and check for errors.
+   for (auto [idx, type] : llvm::enumerate(funcTy.getInputs())) {
++    bool useBarePtrCallConvForArgument =
++        useBarePtrCallConvForAllResults || options.useBarePtrCallConv;
++    if (!useBarePtrCallConvForArguments.empty())
++      useBarePtrCallConvForArgument |= useBarePtrCallConvForArguments[idx];
++    auto funcArgConverter = useBarePtrCallConvForArgument
++                                ? barePtrFuncArgTypeConverter
++                                : structFuncArgTypeConverter;
+     SmallVector<Type, 8> converted;
+     if (failed(funcArgConverter(*this, type, converted)))
+       return {};
+@@ -336,10 +340,13 @@ Type LLVMTypeConverter::convertFunctionSignatureImpl(
+   // If function does not return anything, create the void result type,
+   // if it returns on element, convert it, otherwise pack the result types into
+   // a struct.
++  useBarePtrCallConvForAllResults =
++      useBarePtrCallConvForAllResults || options.useBarePtrCallConv;
+   Type resultType =
+       funcTy.getNumResults() == 0
+           ? LLVM::LLVMVoidType::get(&getContext())
+-          : packFunctionResults(funcTy.getResults(), useBarePtrCallConv);
++          : packFunctionResults(funcTy.getResults(),
++                                useBarePtrCallConvForAllResults);
+   if (!resultType)
+     return {};
+   return LLVM::LLVMFunctionType::get(resultType, result.getConvertedTypes(),
+@@ -350,6 +357,7 @@ Type LLVMTypeConverter::convertFunctionSignature(
+     FunctionType funcTy, bool isVariadic, bool useBarePtrCallConv,
+     LLVMTypeConverter::SignatureConversion &result) const {
+   return convertFunctionSignatureImpl(funcTy, isVariadic, useBarePtrCallConv,
++                                      /*useBarePtrCallConvForArguments=*/{},
+                                       result,
+                                       /*byValRefNonPtrAttrs=*/nullptr);
+ }
+@@ -364,9 +372,26 @@ Type LLVMTypeConverter::convertFunctionSignature(
+   filterByValRefArgAttrs(funcOp, byValRefNonPtrAttrs);
+   auto funcTy = cast<FunctionType>(funcOp.getFunctionType());
+   return convertFunctionSignatureImpl(funcTy, isVariadic, useBarePtrCallConv,
++                                      /*useBarePtrCallConvForArguments=*/{},
+                                       result, &byValRefNonPtrAttrs);
+ }
+ 
++#if BSPUB_DAVINCI_BISHENGIR
++Type LLVMTypeConverter::convertFunctionSignature(
++    FunctionOpInterface funcOp, bool isVariadic,
++    const SmallVector<bool> &useBarePtrCallConvForArguments,
++    bool useBarePtrCallConvForAllResults,
++    LLVMTypeConverter::SignatureConversion &result,
++    SmallVectorImpl<std::optional<NamedAttribute>> &byValRefNonPtrAttrs) const {
++  filterByValRefArgAttrs(funcOp, byValRefNonPtrAttrs);
++  auto funcTy = cast<FunctionType>(funcOp.getFunctionType());
++  return convertFunctionSignatureImpl(funcTy, isVariadic,
++                                      useBarePtrCallConvForAllResults,
++                                      useBarePtrCallConvForArguments, result,
++                                      &byValRefNonPtrAttrs);
++}
++#endif
++
+ /// Converts the function type to a C-compatible format, in particular using
+ /// pointers to memref descriptors for arguments.
+ std::pair<LLVM::LLVMFunctionType, LLVM::LLVMStructType>
 diff --git a/mlir/test/lit.cfg.py b/mlir/test/lit.cfg.py
-index 98d0ddd9a2..141cabd59a 100644
+index f0d4f35ba3..67b14a7a2d 100644
 --- a/mlir/test/lit.cfg.py
 +++ b/mlir/test/lit.cfg.py
-@@ -255,3 +255,6 @@ if config.run_rocm_tests:
+@@ -258,3 +258,6 @@ if config.run_rocm_tests:
  
  if config.arm_emulator_executable:
      config.available_features.add("arm-emulator")
@@ -151,7 +228,7 @@ index 98d0ddd9a2..141cabd59a 100644
 +if config.bspub_davinci_bishengir:
 +    config.available_features.add("bspub_davinci_bishengir")
 diff --git a/mlir/test/lit.site.cfg.py.in b/mlir/test/lit.site.cfg.py.in
-index 411a02849f..a781cd16cf 100644
+index d68d9b1a1f..fbaebef0cd 100644
 --- a/mlir/test/lit.site.cfg.py.in
 +++ b/mlir/test/lit.site.cfg.py.in
 @@ -2,6 +2,9 @@
@@ -164,7 +241,7 @@ index 411a02849f..a781cd16cf 100644
  config.target_triple = "@LLVM_TARGET_TRIPLE@"
  config.llvm_src_root = "@LLVM_SOURCE_DIR@"
  config.llvm_tools_dir = lit_config.substitute("@LLVM_TOOLS_DIR@")
-@@ -63,6 +66,7 @@ config.riscv_vector_emulator_executable = "@RISCV_VECTOR_EMULATOR_EXECUTABLE@"
+@@ -68,6 +71,7 @@ config.riscv_vector_emulator_executable = "@RISCV_VECTOR_EMULATOR_EXECUTABLE@"
  config.riscv_vector_emulator_options = "@RISCV_VECTOR_EMULATOR_OPTIONS@"
  config.riscv_emulator_lli_executable = "@RISCV_EMULATOR_LLI_EXECUTABLE@"
  config.riscv_emulator_utils_lib_dir = "@RISCV_EMULATOR_UTILS_LIB_DIR@"

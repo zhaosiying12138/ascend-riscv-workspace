@@ -79,11 +79,11 @@ diff --git a/mlir/lib/Dialect/SCF/Utils/Utils.cpp b/mlir/lib/Dialect/SCF/Utils/U
 index c0ee9d2afe..b5cabf7218 100644
 --- a/mlir/lib/Dialect/SCF/Utils/Utils.cpp
 +++ b/mlir/lib/Dialect/SCF/Utils/Utils.cpp
-@@ -12,6 +12,8 @@
+@@ -12,7 +12,8 @@
  
  #include "mlir/Dialect/SCF/Utils/Utils.h"
  #include "mlir/Analysis/SliceAnalysis.h"
-+#include "mlir/Dialect/Affine/IR/AffineOps.h"
+ #include "mlir/Dialect/Affine/IR/AffineOps.h"
 +#include "mlir/Config/mlir-config.h"
  #include "mlir/Dialect/Arith/IR/Arith.h"
  #include "mlir/Dialect/Arith/Utils/Utils.h"
