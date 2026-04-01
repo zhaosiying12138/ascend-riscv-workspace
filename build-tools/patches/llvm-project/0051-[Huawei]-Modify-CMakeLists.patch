@@ -1,5 +1,5 @@
 diff --git a/mlir/lib/Dialect/Linalg/IR/CMakeLists.txt b/mlir/lib/Dialect/Linalg/IR/CMakeLists.txt
-index ba8bb5a2cb0b..496aba7512e3 100644
+index ce8dc6ccb0..272ef265fb 100644
 --- a/mlir/lib/Dialect/Linalg/IR/CMakeLists.txt
 +++ b/mlir/lib/Dialect/Linalg/IR/CMakeLists.txt
 @@ -1,9 +1,27 @@
@@ -34,7 +34,7 @@ index ba8bb5a2cb0b..496aba7512e3 100644
  endif()
  
  add_mlir_dialect_library(MLIRLinalgDialect
-@@ -11,7 +29,6 @@
+@@ -11,7 +29,6 @@ add_mlir_dialect_library(MLIRLinalgDialect
    LinalgOps.cpp
    LinalgDialect.cpp
    ValueBoundsOpInterfaceImpl.cpp
@@ -42,3 +42,9 @@ index ba8bb5a2cb0b..496aba7512e3 100644
  
    ADDITIONAL_HEADER_DIRS
    ${MLIR_MAIN_INCLUDE_DIR}/mlir/Dialect/Linalg
+@@ -45,4 +62,5 @@ add_mlir_dialect_library(MLIRLinalgDialect
+   MLIRTensorDialect
+   MLIRValueBoundsOpInterface
+   MLIRViewLikeInterface
++  ${BS_FEAT_LINK_LIBS}
+   )
