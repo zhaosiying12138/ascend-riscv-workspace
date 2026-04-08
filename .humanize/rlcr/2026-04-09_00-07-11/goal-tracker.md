@@ -100,40 +100,39 @@ Following TDD philosophy, each criterion includes positive and negative tests fo
 |-------|--------|--------|--------------|
 | 0 | Initial plan | - | - |
 | 0 | Restarted RLCR with the latest `humanize` dev `codex-only` install and permanent `jq` availability | The previous local install relied on an ad hoc `jq` path, which caused `rlcr-stop-gate.sh` and validator tests to fail with infrastructure errors; the new install plus permanent `jq` removes the false auto-stop behavior | Improves loop reliability without changing AC scope |
+| 0 | Codex review corrected the mutable tracker after `0057` normalization advanced the live frontier to `0059`, removed resolved infrastructure from current blockers and AC completion, and restored explicit AC-6 / AC-7 task mapping in the remaining work | The prior mutable state still pointed at `0057`, treated the resolved `jq` fix as AC-4 progress, and left partition/runtime scope under-tracked relative to `docs/plan.md` | Keeps the remaining work aligned with AC-1 through AC-7 despite the immutable setup omission |
 
 #### Active Tasks
 <!-- Mainline tasks only: each task must directly advance the current round objective and carry routing metadata -->
 | Task | Target AC | Status | Tag | Owner | Notes |
 |------|-----------|--------|-----|-------|-------|
-| Adapt the authoritative LLVM patch stack from `0057` onward on `b5cc222d7429fe6f18c787f633d5262fac2e676f` until `apply_patches.sh` succeeds cleanly | AC-1, AC-3 | in_progress | coding | claude | Current verified frontier is `0057`; `0051` has been regenerated and `0056` normalized to empty |
+| Adapt the authoritative LLVM patch stack from `0059` onward on `b5cc222d7429fe6f18c787f633d5262fac2e676f` until `apply_patches.sh` succeeds cleanly | AC-1, AC-3 | in_progress | coding | claude | `apply_patches.sh` now skips empty `0057`, skips reverse-applicable `0058`, and first fails in `0059` |
 | Build the first authoritative `AscendNPU-IR/build/ascendnpu-ir-pinned` toolchain from the corrected patched tree | AC-1, AC-3 | pending | coding | claude | Must happen only after the repository-order replay is clean |
-| Re-verify the live `triton-ascend -> HIVM -> LLVM MLIR -> LLVM IR -> asm -> object -> ELF` flow on rebuilt authoritative tools | AC-1, AC-2 | pending | coding | claude | Persist a real artifact bundle on the rebuilt baseline |
+| Preserve vector-friendly `HIVM` / `HFusion` lowering on the official FlashAttention hotspot and confine scalar/libm fallback to unsupported transcendental ops only | AC-2, AC-3 | pending | coding | claude | This must be demonstrated on official-path IR, not only on smoke kernels |
+| Re-verify the live `triton-ascend -> HIVM -> LLVM MLIR -> LLVM IR -> asm -> object -> ELF` flow on rebuilt authoritative tools | AC-1, AC-2 | pending | coding | claude | Persist a real official-path artifact bundle on the rebuilt baseline |
 | Fix default Python/backend selection so `import triton.backends.ascend` succeeds in the default shell | AC-4, AC-5 | pending | coding | claude | Current default interpreter still resolves external `new_triton` |
-| Run official FlashAttention acceptance for the fixed non-causal and causal cases and persist `metadata.json` / `validation.json` | AC-4, AC-5 | pending | coding | claude | Requires the authoritative toolchain and local backend install first |
-| Run RVV disassembly checks against official FlashAttention hotspot symbols and persist evidence | AC-3, AC-5 | pending | coding | claude | Toy smoke exists; official hotspot evidence does not |
-| Integrate the partitioned QEMU runtime into the official FlashAttention path and persist partition plans with accepted artifacts | AC-4, AC-5 | pending | coding | claude | Standalone partition smoke exists, but official path integration does not |
+| Run official FlashAttention acceptance for the fixed non-causal and causal cases and persist `metadata.json` / `validation.json` | AC-4, AC-5, AC-7 | pending | coding | claude | Keep `flash_attn/flash_attn_triton.py` unchanged and reject unsupported modes explicitly |
+| Run RVV disassembly checks against official FlashAttention hotspot symbols and persist evidence | AC-2, AC-3, AC-5 | pending | coding | claude | Toy smoke exists, but there is still no official hotspot evidence |
+| Integrate the partitioned QEMU runtime into the official FlashAttention path and persist partition plans with accepted artifacts | AC-4, AC-6, AC-7 | pending | coding | claude | Generic launcher support exists, but official-path integration and dependency-aware validation do not |
 
 ### Blocking Side Issues
 <!-- Only issues that directly block current mainline progress belong here -->
 | Issue | Discovered Round | Blocking AC | Resolution Path |
 |-------|-----------------|-------------|-----------------|
-| `humanize` codex-only gate depended on `jq` not present in the default PATH | 0 | Process support for all ACs | Reinstalled `humanize` dev codex-only and installed `jq` into `~/.local/bin`; verified stop-gate and finalize tests now pass |
-| The authoritative shared LLVM patch frontier currently stops inside `0057-[Backport]-Refactoring-the-definition-of-program-points-in-data.patch` | 0 | AC-1, AC-3 | Normalize `0057`, then continue through `0058+` until repository-order replay is clean |
+| The authoritative shared LLVM patch frontier currently stops inside `0059-[Huawei]-Fix-testcases-readd-addArgumentMaterialization.patch` | 0 | AC-1, AC-3 | Adapt `0059`, then continue through the remaining repository-order patches until `apply_patches.sh` succeeds cleanly |
+| The default Python environment resolves external `new_triton` and still cannot import `triton.backends.ascend` | 0 | AC-4, AC-5 | Make the workspace-local `triton-ascend` installation the default import target before rerunning official FlashAttention acceptance |
 
 ### Queued Side Issues
 <!-- Non-blocking issues stay queued and must NOT replace the round objective -->
 | Issue | Discovered Round | Why Not Blocking | Revisit Trigger |
 |-------|-----------------|------------------|-----------------|
-| Default Python imports external `new_triton` instead of the local Ascend backend | 0 | Important for end-to-end acceptance, but not needed to normalize the LLVM patch stack this round | Revisit immediately after the authoritative toolchain builds |
-| Partition runtime remains standalone smoke-only | 0 | Needed for the official path, but not for the current `0057` patch-stack objective | Revisit after official FlashAttention single-instance acceptance works |
 
 ### Completed and Verified
 <!-- Only move tasks here after Codex verification -->
 | AC | Task | Completed Round | Verified Round | Evidence |
 |----|------|-----------------|----------------|----------|
 | AC-1, AC-3 | Shared LLVM preparation resolves `.deps/llvm-project-pinned` from `triton-ascend/cmake/llvm-hash.txt` to `b5cc222d7429fe6f18c787f633d5262fac2e676f` | 0 | 0 | `build-tools/prepare_llvm20_source.sh` now reads the `triton-ascend` hash, and direct verification showed `.deps/llvm-project-pinned` at `b5cc...` |
-| AC-1, AC-3 | `0002`, `0015`, `0022`, `0050`, and regenerated `0051` have been normalized on the authoritative baseline; `0056` is skipped as an empty upstreamed patch | 0 | 0 | Repository-order replay now advances beyond `0056` and first fails in `0057` |
-| AC-4 | Reinstalled `humanize` dev codex-only and fixed the false auto-stop infrastructure failure by making `jq` permanently available in default PATH | 0 | 0 | `test-stop-gate.sh` passes, `test-finalize-phase.sh` passes, and two direct calls to installed `rlcr-stop-gate.sh` both return `10` block instead of infrastructure failure |
+| AC-1, AC-3 | `0002`, `0015`, `0022`, `0050`, regenerated `0051`, empty `0056`, and normalized-empty `0057` now replay on the authoritative baseline; `0058` is reverse-applicable | 0 | 0 | `env BISHENGIR_SKIP_TORCH_MLIR_PATCHES=1 build-tools/apply_patches.sh` now skips `0057`, skips `0058`, and first fails in `0059` |
 
 ### Explicitly Deferred
 <!-- Items here require strong justification -->
