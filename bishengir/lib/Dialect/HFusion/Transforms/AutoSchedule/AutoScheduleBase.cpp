@@ -1124,7 +1124,8 @@ LogicalResult SchedulerBase::applyCSEAndCanonicalizePass(
     func::FuncOp target, ArrayRef<std::string> disabledPatterns) const {
   PassManager pm(target->getContext());
   CanonicalizerOptions options;
-  options.disabledPatterns = disabledPatterns;
+  options.disabledPatterns.assign(disabledPatterns.begin(),
+                                  disabledPatterns.end());
   pm.addPass(bishengir::createExtendedCanonicalizerPass(options));
   pm.addPass(createCSEPass());
   if (failed(pm.run(target))) {
@@ -1215,7 +1216,8 @@ void AutoSchedulePass::setOptionsForFunc(AutoScheduleOptions &options,
   options.maxBufferCntTuning = this->maxBufferCntTuning;
   options.enableCountBufferDmaOpt = this->enableCountBufferDmaOpt;
   options.enableManageHostResources = this->enableManageHostResources;
-  options.cubeTilingTuning = this->cubeTilingTuning;
+  options.cubeTilingTuning.assign(this->cubeTilingTuning.begin(),
+                                  this->cubeTilingTuning.end());
   options.enableSymbolAnalysis = this->enableSymbolAnalysis;
 
   auto maybeFusionKind = hfusion::tryGetFusionKind(func);
