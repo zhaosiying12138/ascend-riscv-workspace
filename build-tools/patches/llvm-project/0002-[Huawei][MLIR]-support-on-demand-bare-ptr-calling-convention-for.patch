@@ -38,7 +38,7 @@ index c94892fd4f..e2a3319399 100644
      /// Use malloc for heap allocations.
      Malloc,
 diff --git a/mlir/include/mlir/Conversion/LLVMCommon/TypeConverter.h b/mlir/include/mlir/Conversion/LLVMCommon/TypeConverter.h
-index d79b90f840..a297a32474 100644
+index d79b90f840..aeb6750ec2 100644
 --- a/mlir/include/mlir/Conversion/LLVMCommon/TypeConverter.h
 +++ b/mlir/include/mlir/Conversion/LLVMCommon/TypeConverter.h
 @@ -14,6 +14,7 @@
@@ -49,7 +49,7 @@ index d79b90f840..a297a32474 100644
  #include "mlir/Conversion/LLVMCommon/LoweringOptions.h"
  #include "mlir/IR/BuiltinTypes.h"
  #include "mlir/Transforms/DialectConversion.h"
-@@ -70,6 +71,19 @@ public:
+@@ -70,6 +71,17 @@ public:
                                  SmallVectorImpl<std::optional<NamedAttribute>>
                                      &byValRefNonPtrAttrs) const;
  
@@ -61,16 +61,25 @@ index d79b90f840..a297a32474 100644
 +      const SmallVector<bool> &useBarePtrCallConvForArguments,
 +      bool useBarePtrCallConvForAllResults, SignatureConversion &result,
 +      SmallVectorImpl<std::optional<NamedAttribute>> &byValRefNonPtrAttrs)
-+      const {
-+    llvm_unreachable("not implemented.");
-+  }
++      const;
 +#endif
 +
    /// Convert a non-empty list of types to be returned from a function into an
    /// LLVM-compatible type. In particular, if more than one value is returned,
    /// create an LLVM dialect structure type with elements that correspond to
+@@ -187,7 +199,9 @@ private:
+   /// `llvm.byref` arguments that were already converted to LLVM pointer types
+   /// are removed from 'byValRefNonPtrAttrs`.
+   Type convertFunctionSignatureImpl(
+-      FunctionType funcTy, bool isVariadic, bool useBarePtrCallConv,
++      FunctionType funcTy, bool isVariadic,
++      bool useBarePtrCallConvForAllResults,
++      ArrayRef<bool> useBarePtrCallConvForArguments,
+       LLVMTypeConverter::SignatureConversion &result,
+       SmallVectorImpl<std::optional<NamedAttribute>> *byValRefNonPtrAttrs)
+       const;
 diff --git a/mlir/lib/Conversion/FuncToLLVM/FuncToLLVM.cpp b/mlir/lib/Conversion/FuncToLLVM/FuncToLLVM.cpp
-index 27c43e0daa..9aa5ecb1b7 100644
+index 27c43e0daa..e1192fada7 100644
 --- a/mlir/lib/Conversion/FuncToLLVM/FuncToLLVM.cpp
 +++ b/mlir/lib/Conversion/FuncToLLVM/FuncToLLVM.cpp
 @@ -14,6 +14,7 @@
@@ -137,6 +146,28 @@ index 27c43e0daa..9aa5ecb1b7 100644
    if (!llvmType)
      return rewriter.notifyMatchFailure(funcOp, "signature conversion failed");
  
+@@ -527,6 +566,21 @@ struct CallOpInterfaceLowering : public ConvertOpToLLVMPattern<CallOpType> {
+         return failure();
+     }
+ 
++#if BSPUB_DAVINCI_BISHENGIR
++    if (this->getTypeConverter()->getOptions().useBarePtrCallConv) {
++      auto canUseBarePtr =
++          llvm::all_of(callOp->getOperands(), [&](mlir::Value operand) {
++            if (auto memrefTy = dyn_cast<BaseMemRefType>(operand.getType())) {
++              return this->getTypeConverter()->canConvertToBarePtr(memrefTy);
++            }
++            return true;
++          });
++      if (!canUseBarePtr) {
++        return failure();
++      }
++    }
++#endif
++
+     if (useBarePtrCallConv) {
+       for (auto it : callOp->getOperands()) {
+         Type operandType = it.getType();
 diff --git a/mlir/lib/Conversion/LLVMCommon/TypeConverter.cpp b/mlir/lib/Conversion/LLVMCommon/TypeConverter.cpp
 index 5a92fa839e..94e7877f9c 100644
 --- a/mlir/lib/Conversion/LLVMCommon/TypeConverter.cpp
@@ -228,7 +259,7 @@ index f0d4f35ba3..67b14a7a2d 100644
 +if config.bspub_davinci_bishengir:
 +    config.available_features.add("bspub_davinci_bishengir")
 diff --git a/mlir/test/lit.site.cfg.py.in b/mlir/test/lit.site.cfg.py.in
-index d68d9b1a1f..fbaebef0cd 100644
+index d68d9b1a1f..bcbb682c9d 100644
 --- a/mlir/test/lit.site.cfg.py.in
 +++ b/mlir/test/lit.site.cfg.py.in
 @@ -2,6 +2,9 @@
@@ -241,6 +272,15 @@ index d68d9b1a1f..fbaebef0cd 100644
  config.target_triple = "@LLVM_TARGET_TRIPLE@"
  config.llvm_src_root = "@LLVM_SOURCE_DIR@"
  config.llvm_tools_dir = lit_config.substitute("@LLVM_TOOLS_DIR@")
+@@ -41,7 +44,7 @@ config.mlir_run_amx_tests = @MLIR_RUN_AMX_TESTS@
+ config.mlir_run_arm_sve_tests = @MLIR_RUN_ARM_SVE_TESTS@
+ # This is a workaround for the fact that LIT's:
+ #   %if <cond>
+-# requires <cond> to be in the set of available features. 
++# requires <cond> to be in the set of available features.
+ # TODO: Update LIT's TestRunner so that this is not required.
+ if config.mlir_run_arm_sve_tests:
+     config.available_features.add("mlir_arm_sve_tests")
 @@ -68,6 +71,7 @@ config.riscv_vector_emulator_executable = "@RISCV_VECTOR_EMULATOR_EXECUTABLE@"
  config.riscv_vector_emulator_options = "@RISCV_VECTOR_EMULATOR_OPTIONS@"
  config.riscv_emulator_lli_executable = "@RISCV_EMULATOR_LLI_EXECUTABLE@"
