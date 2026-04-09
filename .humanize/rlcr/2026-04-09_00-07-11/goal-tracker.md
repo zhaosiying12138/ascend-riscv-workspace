@@ -92,7 +92,7 @@ Following TDD philosophy, each criterion includes positive and negative tests fo
 ## MUTABLE SECTION
 <!-- Update each round with justification for changes -->
 
-### Plan Version: 1 (Updated: Round 0)
+### Plan Version: 1 (Updated: Round 1)
 
 #### Plan Evolution Log
 <!-- Document any changes to the plan with justification -->
@@ -101,12 +101,13 @@ Following TDD philosophy, each criterion includes positive and negative tests fo
 | 0 | Initial plan | - | - |
 | 0 | Restarted RLCR with the latest `humanize` dev `codex-only` install and permanent `jq` availability | The previous local install relied on an ad hoc `jq` path, which caused `rlcr-stop-gate.sh` and validator tests to fail with infrastructure errors; the new install plus permanent `jq` removes the false auto-stop behavior | Improves loop reliability without changing AC scope |
 | 0 | Codex review corrected the mutable tracker after `0057` normalization advanced the live frontier to `0059`, removed resolved infrastructure from current blockers and AC completion, and restored explicit AC-6 / AC-7 task mapping in the remaining work | The prior mutable state still pointed at `0057`, treated the resolved `jq` fix as AC-4 progress, and left partition/runtime scope under-tracked relative to `docs/plan.md` | Keeps the remaining work aligned with AC-1 through AC-7 despite the immutable setup omission |
+| 1 | Codex review verified that regenerated `0059` now replays on the authoritative baseline and moved the live LLVM blocker to `0066-[Huawei][LLVM]-Fix-double-free-dead-alloc-and-store.patch` | Round 1 advanced the repository-order replay beyond `0059`, but the mutable tracker still named `0059` as the current blocker even though `apply_patches.sh` now fails later in `mlir/lib/Dialect/MemRef/Utils/MemRefUtils.cpp` | Keeps AC-1 / AC-3 mainline work anchored to the real next blocker |
 
 #### Active Tasks
 <!-- Mainline tasks only: each task must directly advance the current round objective and carry routing metadata -->
 | Task | Target AC | Status | Tag | Owner | Notes |
 |------|-----------|--------|-----|-------|-------|
-| Adapt the authoritative LLVM patch stack from `0059` onward on `b5cc222d7429fe6f18c787f633d5262fac2e676f` until `apply_patches.sh` succeeds cleanly | AC-1, AC-3 | in_progress | coding | claude | `apply_patches.sh` now skips empty `0057`, skips reverse-applicable `0058`, and first fails in `0059` |
+| Adapt the authoritative LLVM patch stack from `0066` onward on `b5cc222d7429fe6f18c787f633d5262fac2e676f` until `apply_patches.sh` succeeds cleanly | AC-1, AC-3 | in_progress | coding | claude | `apply_patches.sh` now replays regenerated `0059`, applies the intervening patches, and first fails in `0066` at `mlir/lib/Dialect/MemRef/Utils/MemRefUtils.cpp` |
 | Build the first authoritative `AscendNPU-IR/build/ascendnpu-ir-pinned` toolchain from the corrected patched tree | AC-1, AC-3 | pending | coding | claude | Must happen only after the repository-order replay is clean |
 | Preserve vector-friendly `HIVM` / `HFusion` lowering on the official FlashAttention hotspot and confine scalar/libm fallback to unsupported transcendental ops only | AC-2, AC-3 | pending | coding | claude | This must be demonstrated on official-path IR, not only on smoke kernels |
 | Re-verify the live `triton-ascend -> HIVM -> LLVM MLIR -> LLVM IR -> asm -> object -> ELF` flow on rebuilt authoritative tools | AC-1, AC-2 | pending | coding | claude | Persist a real official-path artifact bundle on the rebuilt baseline |
@@ -119,7 +120,7 @@ Following TDD philosophy, each criterion includes positive and negative tests fo
 <!-- Only issues that directly block current mainline progress belong here -->
 | Issue | Discovered Round | Blocking AC | Resolution Path |
 |-------|-----------------|-------------|-----------------|
-| The authoritative shared LLVM patch frontier currently stops inside `0059-[Huawei]-Fix-testcases-readd-addArgumentMaterialization.patch` | 0 | AC-1, AC-3 | Adapt `0059`, then continue through the remaining repository-order patches until `apply_patches.sh` succeeds cleanly |
+| The authoritative shared LLVM patch frontier currently stops inside `0066-[Huawei][LLVM]-Fix-double-free-dead-alloc-and-store.patch` | 1 | AC-1, AC-3 | Adapt `0066` against the current `MemRefUtils.cpp`, then continue through the remaining repository-order patches until `apply_patches.sh` succeeds cleanly |
 | The default Python environment resolves external `new_triton` and still cannot import `triton.backends.ascend` | 0 | AC-4, AC-5 | Make the workspace-local `triton-ascend` installation the default import target before rerunning official FlashAttention acceptance |
 
 ### Queued Side Issues
@@ -133,6 +134,7 @@ Following TDD philosophy, each criterion includes positive and negative tests fo
 |----|------|-----------------|----------------|----------|
 | AC-1, AC-3 | Shared LLVM preparation resolves `.deps/llvm-project-pinned` from `triton-ascend/cmake/llvm-hash.txt` to `b5cc222d7429fe6f18c787f633d5262fac2e676f` | 0 | 0 | `build-tools/prepare_llvm20_source.sh` now reads the `triton-ascend` hash, and direct verification showed `.deps/llvm-project-pinned` at `b5cc...` |
 | AC-1, AC-3 | `0002`, `0015`, `0022`, `0050`, regenerated `0051`, empty `0056`, and normalized-empty `0057` now replay on the authoritative baseline; `0058` is reverse-applicable | 0 | 0 | `env BISHENGIR_SKIP_TORCH_MLIR_PATCHES=1 build-tools/apply_patches.sh` now skips `0057`, skips `0058`, and first fails in `0059` |
+| AC-1, AC-3 | Regenerated `0059` now replays on the authoritative baseline and the first live blocker moves to `0066` in `mlir/lib/Dialect/MemRef/Utils/MemRefUtils.cpp` | 1 | 1 | Direct replay of `env BISHENGIR_SKIP_TORCH_MLIR_PATCHES=1 build-tools/apply_patches.sh` on Round 1 reset the pinned tree, skipped `0056` and `0057` as empty, skipped `0058` as reverse-applicable, and failed later with `Hunk #2 NOT MERGED at 188-192` while applying `0066` |
 
 ### Explicitly Deferred
 <!-- Items here require strong justification -->
