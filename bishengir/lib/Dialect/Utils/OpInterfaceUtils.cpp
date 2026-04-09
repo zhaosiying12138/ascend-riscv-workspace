@@ -67,7 +67,8 @@ struct ExtensionRegistry {
 
   void apply(DialectRegistry &registry) {
     for (auto &&param : ctorParams) {
-      registry.addExtension(std::make_unique<Extension>(param));
+      registry.addExtension(TypeID::getFromOpaquePointer(&param),
+                            std::make_unique<Extension>(param));
     }
   }
 
