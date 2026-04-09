@@ -102,21 +102,9 @@ static const char *const stringifyEnumDeclStr = R"(
 ///  {int AiCoreCount = 24;},
 static SmallVector<RecordVal>
 getSpecSuperClassEntries(const Record *derivedClassRecord) {
-#if defined(__LLVM_MAJOR_VERSION_22_COMPATIBLE__)
-  // LLVM 22: return ArrayRef<std::pair<const Record *, SMRange>>
-  auto superClasses = derivedClassRecord->getDirectSuperClasses();
-  const Record *superClass = superClasses.front().first;
-#elif defined(__LLVM_MAJOR_VERSION_21_COMPATIBLE__) || defined(__LLVM_MAJOR_VERSION_20_COMPATIBLE__)
-  // LLVM 20/21: input SmallVector<const Record *>
   SmallVector<const Record *> superClasses;
   derivedClassRecord->getDirectSuperClasses(superClasses);
   const Record *superClass = superClasses.front();
-#else
-  // LLVM 19: input SmallVector<Record *>
-  SmallVector<Record *> superClasses;
-  derivedClassRecord->getDirectSuperClasses(superClasses);
-  Record *superClass = superClasses.front();
-#endif
   return llvm::to_vector(superClass->getValues());
 }
 
@@ -241,13 +229,8 @@ Attribute TargetSpec::getSpecEntry(DeviceSpec specEntry, OpBuilder& builder) con
 
 /// Emit a function to map string to \c DeviceTarget enum.
 
-#if defined(__LLVM_MAJOR_VERSION_20_COMPATIBLE__) || defined(__LLVM_MAJOR_VERSION_21_COMPATIBLE__) 
-static void emitStrToSymFnForDeviceTarget(const std::vector<const Record *> &records,
+static void emitStrToSymFnForDeviceTarget(ArrayRef<const Record *> records,
                                           raw_ostream &OS) {
-#else
-static void emitStrToSymFnForDeviceTarget(const std::vector<Record *> &records,
-                                          raw_ostream &OS) {
-#endif
   const auto *enumName = "TargetDevice";
   OS << formatv("{0} symbolize{0}Enum(::llvm::StringRef str){{\n", enumName);
   OS << formatv("  return ::llvm::StringSwitch<{0}>(str)\n", enumName);
@@ -261,13 +244,8 @@ static void emitStrToSymFnForDeviceTarget(const std::vector<Record *> &records,
 }
 
 /// Emit a function to map \c DeviceTarget enum to string.
-#if defined(__LLVM_MAJOR_VERSION_20_COMPATIBLE__) || defined(__LLVM_MAJOR_VERSION_21_COMPATIBLE__) 
-static void emitSymToStrFnForDeviceTarget(const std::vector<const Record *> &records,
+static void emitSymToStrFnForDeviceTarget(ArrayRef<const Record *> records,
                                           raw_ostream &OS) {
-#else
-static void emitSymToStrFnForDeviceTarget(const std::vector<Record *> &records,
-                                          raw_ostream &OS) {
-#endif
   const auto *enumName = "TargetDevice";
   OS << formatv("::llvm::StringRef stringify{0}Enum({0} val){{\n", enumName);
 #if defined(__LLVM_MAJOR_VERSION_20_COMPATIBLE__) || defined(__LLVM_MAJOR_VERSION_21_COMPATIBLE__)

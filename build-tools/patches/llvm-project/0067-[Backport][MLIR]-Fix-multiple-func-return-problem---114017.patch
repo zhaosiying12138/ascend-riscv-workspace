@@ -35,7 +35,6 @@ index 0b91d3d675b7..e8e6226460ac 100644
  /// The state of analysis of a FuncOp.
  enum class FuncOpAnalysisState { NotAnalyzed, InProgress, Analyzed };
 diff --git a/mlir/lib/Dialect/Bufferization/Transforms/FuncBufferizableOpInterfaceImpl.cpp b/mlir/lib/Dialect/Bufferization/Transforms/FuncBufferizableOpInterfaceImpl.cpp
-index 6e91d3b89a7c..128c55e066d4 100644
 --- a/mlir/lib/Dialect/Bufferization/Transforms/FuncBufferizableOpInterfaceImpl.cpp
 +++ b/mlir/lib/Dialect/Bufferization/Transforms/FuncBufferizableOpInterfaceImpl.cpp
 @@ -19,6 +19,15 @@
@@ -54,7 +53,7 @@ index 6e91d3b89a7c..128c55e066d4 100644
  namespace bufferization {
  namespace func_ext {
  
-@@ -41,20 +50,6 @@ void FuncAnalysisState::startFunctionAnalysis(FuncOp funcOp) {
+@@ -41,20 +50,6 @@
  #endif // NDEBUG
  }
  
@@ -75,7 +74,7 @@ index 6e91d3b89a7c..128c55e066d4 100644
  /// Return the index-th bufferized function argument type. This assumes that the
  /// specified argument is a tensor. If the tensor is ranked, a layout map may be
  /// specified by the user (as per `options.functionArgTypeConverterFn`).
-@@ -372,15 +367,6 @@ struct FuncOpInterface
+@@ -372,15 +367,6 @@
          getBufferType(op, value, options, invocationStack);
    }
  
@@ -91,7 +90,7 @@ index 6e91d3b89a7c..128c55e066d4 100644
    /// Rewrite function bbArgs and return values into buffer form. This function
    /// bufferizes the function signature and the ReturnOp. When the entire
    /// function body has been bufferized, function return types can be switched
-@@ -427,41 +413,38 @@ struct FuncOpInterface
+@@ -427,41 +413,38 @@
        return success();
      }
  
@@ -111,7 +110,7 @@ index 6e91d3b89a7c..128c55e066d4 100644
 -    // 2. Bufferize all operands of the return op.
 -    SmallVector<Value> returnValues;
 -    for (auto [returnVal, bufferizedType] :
--         llvm::zip_equal(returnOp->getOperands(), retTypes)) {
+-         llvm::zip_equal(returnOp.getOperands(), retTypes)) {
 -      auto tensorType = dyn_cast<TensorType>(returnVal.getType());
 -      rewriter.setInsertionPoint(returnOp);
 -
@@ -154,21 +153,21 @@ index 6e91d3b89a7c..128c55e066d4 100644
 -
      // 3. Set the new function type.
      funcOp.setType(newFuncType);
-     return success();
+ 
 diff --git a/mlir/lib/Dialect/Bufferization/Transforms/OneShotModuleBufferize.cpp b/mlir/lib/Dialect/Bufferization/Transforms/OneShotModuleBufferize.cpp
-index 0a4072605c26..a11a7e8a272c 100644
 --- a/mlir/lib/Dialect/Bufferization/Transforms/OneShotModuleBufferize.cpp
 +++ b/mlir/lib/Dialect/Bufferization/Transforms/OneShotModuleBufferize.cpp
-@@ -86,20 +86,6 @@ getOrCreateFuncAnalysisState(OneShotAnalysisState &state) {
+@@ -86,20 +86,6 @@
    return state.addExtension<FuncAnalysisState>();
  }
  
 -/// Return the unique ReturnOp that terminates `funcOp`.
 -/// Return nullptr if there is no such unique ReturnOp.
--static func::ReturnOp getAssumedUniqueReturnOp(func::FuncOp funcOp) {
--  func::ReturnOp returnOp;
--  for (Block &b : funcOp.getBody()) {
--    if (auto candidateOp = dyn_cast<func::ReturnOp>(b.getTerminator())) {
+-static Operation *getAssumedUniqueReturnOp(FunctionOpInterface funcOp) {
+-  Operation *returnOp = nullptr;
+-  for (Block &b : funcOp.getFunctionBody()) {
+-    auto candidateOp = b.getTerminator();
+-    if (candidateOp && candidateOp->hasTrait<OpTrait::ReturnLike>()) {
 -      if (returnOp)
 -        return nullptr;
 -      returnOp = candidateOp;
@@ -176,16 +175,15 @@ index 0a4072605c26..a11a7e8a272c 100644
 -  }
 -  return returnOp;
 -}
--
+ 
  namespace {
  
- /// Annotate IR with the results of the analysis. For testing purposes only.
-@@ -146,24 +132,80 @@ aliasingFuncOpBBArgsAnalysis(FuncOp funcOp, OneShotAnalysisState &state,
+@@ -147,24 +133,82 @@
      return success();
    }
  
 -  // Support only single return-terminated block in the function.
--  func::ReturnOp returnOp = getAssumedUniqueReturnOp(funcOp);
+-  Operation *returnOp = getAssumedUniqueReturnOp(funcOp);
 -  assert(returnOp && "expected func with single return op");
 -
 -  for (OpOperand &returnVal : returnOp->getOpOperands())
@@ -199,7 +197,9 @@ index 0a4072605c26..a11a7e8a272c 100644
 -            if (state.getOptions().testAnalysisOnly)
 -              annotateEquivalentReturnBbArg(returnVal, bbArg);
 +  // Find all func.return ops.
-+  SmallVector<func::ReturnOp> returnOps = getReturnOps(funcOp);
++  auto concreteFuncOp = dyn_cast<func::FuncOp>(funcOp.getOperation());
++  assert(concreteFuncOp && "expected func::FuncOp");
++  SmallVector<func::ReturnOp> returnOps = getReturnOps(concreteFuncOp);
 +  assert(!returnOps.empty() && "expected at least one ReturnOp");
 +
 +  // Build alias sets. Merge all aliases from all func.return ops.
@@ -277,12 +277,12 @@ index 0a4072605c26..a11a7e8a272c 100644
  
    return success();
  }
-@@ -299,14 +341,6 @@ getFuncOpsOrderedByCalls(ModuleOp moduleOp,
+@@ -298,14 +342,6 @@
    // For each FuncOp, the number of func::CallOp it contains.
-   DenseMap<func::FuncOp, unsigned> numberCallOpsContainedInFuncOp;
-   WalkResult res = moduleOp.walk([&](func::FuncOp funcOp) -> WalkResult {
--    if (!funcOp.getBody().empty()) {
--      func::ReturnOp returnOp = getAssumedUniqueReturnOp(funcOp);
+   DenseMap<FunctionOpInterface, unsigned> numberCallOpsContainedInFuncOp;
+   WalkResult res = moduleOp.walk([&](FunctionOpInterface funcOp) -> WalkResult {
+-    if (!funcOp.getFunctionBody().empty()) {
+-      Operation *returnOp = getAssumedUniqueReturnOp(funcOp);
 -      if (!returnOp)
 -        return funcOp->emitError()
 -               << "cannot bufferize a FuncOp with tensors and "
@@ -291,8 +291,8 @@ index 0a4072605c26..a11a7e8a272c 100644
 -
      // Collect function calls and populate the caller map.
      numberCallOpsContainedInFuncOp[funcOp] = 0;
-     return funcOp.walk([&](func::CallOp callOp) -> WalkResult {
-@@ -342,6 +376,42 @@ getFuncOpsOrderedByCalls(ModuleOp moduleOp,
+     return funcOp.walk([&](CallOpInterface callOp) -> WalkResult {
+@@ -342,6 +378,42 @@
    return success();
  }
  
@@ -335,19 +335,18 @@ index 0a4072605c26..a11a7e8a272c 100644
  /// Fold return values that are memref casts and update function return types.
  ///
  /// During FuncOp bufferization, the exact type of the returned memrefs (if any)
-@@ -350,21 +420,33 @@ getFuncOpsOrderedByCalls(ModuleOp moduleOp,
+@@ -350,21 +422,35 @@
  /// entire function body, a more concise memref type can potentially be used for
  /// the return type of the function.
- static void foldMemRefCasts(func::FuncOp funcOp) {
+ static void foldMemRefCasts(FunctionOpInterface funcOp) {
 +  // There is nothing to do for bodiless ops.
-   if (funcOp.getBody().empty())
+   if (funcOp.getFunctionBody().empty())
      return;
  
--  func::ReturnOp returnOp = getAssumedUniqueReturnOp(funcOp);
+-  Operation *returnOp = getAssumedUniqueReturnOp(funcOp);
 -  SmallVector<Type> resultTypes;
-+  // Compute the common result types of all return ops.
-+  SmallVector<func::ReturnOp> returnOps = getReturnOps(funcOp);
-+  SmallVector<Type> resultTypes = getReturnTypes(returnOps);
++  auto concreteFuncOp = dyn_cast<func::FuncOp>(funcOp.getOperation());
++  assert(concreteFuncOp && "expected func::FuncOp");
  
 -  for (OpOperand &operand : returnOp->getOpOperands()) {
 -    if (auto castOp = operand.get().getDefiningOp<memref::CastOp>()) {
@@ -355,13 +354,16 @@ index 0a4072605c26..a11a7e8a272c 100644
 -      resultTypes.push_back(castOp.getSource().getType());
 -    } else {
 -      resultTypes.push_back(operand.get().getType());
++  // Compute the common result types of all return ops.
++  SmallVector<func::ReturnOp> returnOps = getReturnOps(concreteFuncOp);
++  SmallVector<Type> resultTypes = getReturnTypes(returnOps);
++
 +  // Remove direct casts.
 +  for (func::ReturnOp returnOp : returnOps) {
 +    for (OpOperand &operand : returnOp->getOpOperands()) {
 +      // Bail if no common result type was found.
-+      if (resultTypes[operand.getOperandNumber()]) {
++      if (resultTypes[operand.getOperandNumber()])
 +        operand.set(unpackCast(operand.get()));
-+      }
      }
    }
  
@@ -370,12 +372,12 @@ index 0a4072605c26..a11a7e8a272c 100644
 +  for (int i = 0; i < static_cast<int>(resultTypes.size()); ++i) {
 +    if (resultTypes[i])
 +      continue;
-+    resultTypes[i] = funcOp.getFunctionType().getResult(i);
++    resultTypes[i] = funcOp.getResultTypes()[i];
 +  }
 +
 +  // Update the function type.
-   auto newFuncType = FunctionType::get(
-       funcOp.getContext(), funcOp.getFunctionType().getInputs(), resultTypes);
+   auto newFuncType = FunctionType::get(funcOp.getContext(),
+                                        funcOp.getArgumentTypes(), resultTypes);
    funcOp.setType(newFuncType);
 diff --git a/mlir/test/Dialect/Bufferization/Transforms/one-shot-module-bufferize-analysis.mlir b/mlir/test/Dialect/Bufferization/Transforms/one-shot-module-bufferize-analysis.mlir
 index 42d9cc00d3ff..a971939fc113 100644

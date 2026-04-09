@@ -110,8 +110,7 @@ bool emitCompileOption(const ConfigOption &option, raw_ostream &OS) {
 }
 
 bool emitCollectConfigs(const RecordKeeper &records, raw_ostream &OS) {
-  std::vector<Record *> specs =
-      records.getAllDerivedDefinitions(kOptionClassName);
+  auto specs = records.getAllDerivedDefinitions(kOptionClassName);
   OS << "#ifdef GEN_OPTION_COLLECTION\n";
   for (const Record *R : specs) {
     ConfigOption cfgOpt(R);
@@ -139,8 +138,7 @@ if (optStr.str() == "{0}") {
 
 /// Main entry to emit compile tool's command line option registration.
 bool emitCompileOptions(const RecordKeeper &records, raw_ostream &OS) {
-  std::vector<Record *> specs =
-      records.getAllDerivedDefinitions(kOptionClassName);
+  auto specs = records.getAllDerivedDefinitions(kOptionClassName);
   OS << "#ifdef GEN_OPTION_REGISTRATIONS\n";
 
   for (const Record *R : specs) {
