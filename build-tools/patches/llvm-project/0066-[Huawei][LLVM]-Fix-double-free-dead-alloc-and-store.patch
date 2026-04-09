@@ -2,7 +2,7 @@ diff --git a/mlir/lib/Dialect/MemRef/Utils/MemRefUtils.cpp b/mlir/lib/Dialect/Me
 index 4879c5cc98ea..42e9eee7bab5 100644
 --- a/mlir/lib/Dialect/MemRef/Utils/MemRefUtils.cpp
 +++ b/mlir/lib/Dialect/MemRef/Utils/MemRefUtils.cpp
-@@ -160,6 +160,22 @@ static bool resultIsNotRead(Operation *op, std::vector<Operation *> &uses) {
+@@ -159,6 +159,22 @@ static bool resultIsNotRead(Operation *op, std::vector<Operation *> &uses) {
  }
  
  void eraseDeadAllocAndStores(RewriterBase &rewriter, Operation *parentOp) {
@@ -25,10 +25,10 @@ index 4879c5cc98ea..42e9eee7bab5 100644
    std::vector<Operation *> opToErase;
    parentOp->walk([&](memref::AllocOp op) {
      std::vector<Operation *> candidates;
-@@ -171,6 +187,7 @@ void eraseDeadAllocAndStores(RewriterBase &rewriter, Operation *parentOp) {
-   for (Operation *op : opToErase) {
+@@ -169,6 +185,7 @@ void eraseDeadAllocAndStores(RewriterBase &rewriter, Operation *parentOp) {
+   });
+   for (Operation *op : opToErase)
      rewriter.eraseOp(op);
-   }
 +#endif
  }
  
