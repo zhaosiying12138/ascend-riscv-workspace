@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import contextlib
 import importlib.util
 import json
 import math
@@ -34,24 +35,45 @@ def reference_flash_attn(q, k, v, causal: bool):
     return out.transpose(1, 2).contiguous()
 
 
+@contextlib.contextmanager
+def emit_case_artifacts(mod, case_dir: Path):
+    kernel = getattr(mod, "_fwd_kernel", None)
+    if kernel is None or not hasattr(kernel, "run"):
+        raise RuntimeError("official FlashAttention module does not expose a Triton _fwd_kernel.run entrypoint")
+
+    original_run = kernel.run
+
+    def run_with_artifacts(*args, **kwargs):
+        kwargs.setdefault("emit_artifacts_dir", str(case_dir))
+        return original_run(*args, **kwargs)
+
+    kernel.run = run_with_artifacts
+    try:
+        yield
+    finally:
+        kernel.run = original_run
+
+
 def run_case(mod, artifact_dir: Path, causal: bool):
     batch, heads, seqlen, d = 1, 2, 128, 64
     device = "cuda"
     dtype = torch.float16
+    case_dir = artifact_dir / ("causal" if causal else "noncausal")
+    case_dir.mkdir(parents=True, exist_ok=True)
     q = torch.randn((batch, seqlen, heads, d), device=device, dtype=dtype)
     k = torch.randn((batch, seqlen, heads, d), device=device, dtype=dtype)
     v = torch.randn((batch, seqlen, heads, d), device=device, dtype=dtype)
-    out, _, _ = mod._flash_attn_forward(q, k, v, bias=None, causal=causal, softmax_scale=None)
+    with emit_case_artifacts(mod, case_dir):
+        out, _, _ = mod._flash_attn_forward(q, k, v, bias=None, causal=causal, softmax_scale=None)
     ref = reference_flash_attn(q, k, v, causal)
     max_abs_err = float((out - ref).abs().max().item())
     denom = torch.maximum(ref.abs(), torch.full_like(ref, 1e-6))
     max_rel_err = float(((out - ref).abs() / denom).max().item())
-    case_dir = artifact_dir / ("causal" if causal else "noncausal")
-    case_dir.mkdir(parents=True, exist_ok=True)
     result = {
         "causal": causal,
         "shape": [batch, heads, seqlen, d],
         "dtype": str(dtype),
+        "artifact_dir": str(case_dir),
         "max_abs_err": max_abs_err,
         "max_rel_err": max_rel_err,
     }
@@ -81,6 +103,8 @@ def main():
     os.environ["TRITON_QEMU_PARTITION_AXIS"] = str(args.partition_axis)
     if args.partition_arg_names:
         os.environ["TRITON_QEMU_PARTITION_ARG_NAMES"] = args.partition_arg_names
+    else:
+        os.environ.pop("TRITON_QEMU_PARTITION_ARG_NAMES", None)
 
     flash_attn_root = Path(args.flash_attn_root).resolve()
     artifact_dir = Path(args.artifact_dir).resolve()
