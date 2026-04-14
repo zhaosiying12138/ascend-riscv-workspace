@@ -124,6 +124,7 @@ Following TDD philosophy, each criterion includes positive and negative tests fo
 |-------|-----------------|-------------|-----------------|
 | The default Python environment resolves external `new_triton` and still cannot import `triton.backends.ascend` | 0 | AC-4, AC-5 | Make the workspace-local `triton-ascend` installation the default import target before rerunning official FlashAttention acceptance |
 | The current official FlashAttention acceptance script does not pass `emit_artifacts_dir`, so it cannot persist `metadata.json`, `kernel.ttir.mlir`, `kernel.hivm.mlir`, `kernel.llvm.mlir`, `kernel.ll`, `kernel.s`, `kernel.o`, `kernel.elf`, or `partition_plan.json` even if execution succeeds | 3 | AC-1, AC-4, AC-5, AC-6 | Thread `emit_artifacts_dir` through the official acceptance path, write per-case artifact roots before compilation, and rerun the official non-causal, causal, and partitioned acceptance cases on the rebuilt pinned tools |
+| The current host environment reports `torch.cuda.is_available() == False`, and the official acceptance script exits before compilation when CUDA is unavailable | 3 | AC-4, AC-5, AC-7 | Run the official FlashAttention acceptance on a CUDA-capable host or otherwise provide CUDA runtime support before claiming end-to-end official-path execution and validation |
 
 ### Queued Side Issues
 <!-- Non-blocking issues stay queued and must NOT replace the round objective -->
