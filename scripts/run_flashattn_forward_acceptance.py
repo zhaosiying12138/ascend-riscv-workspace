@@ -81,6 +81,13 @@ def run_case(mod, artifact_dir: Path, causal: bool):
     return result
 
 
+def set_partition_env(var_name: str, value: str):
+    if value:
+        os.environ[var_name] = value
+    else:
+        os.environ.pop(var_name, None)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run official FlashAttention forward acceptance cases.")
     parser.add_argument("--flash-attn-root", default="flash-attention", help="Path to the flash-attention repo")
@@ -92,6 +99,16 @@ def main():
         default="",
         help="JSON array of kernel argument names to partition, if known",
     )
+    parser.add_argument(
+        "--partition-dependencies",
+        default="",
+        help="JSON array describing partition execution order dependencies",
+    )
+    parser.add_argument(
+        "--partition-linkages",
+        default="",
+        help="JSON array describing producer/consumer partition linkages",
+    )
     args = parser.parse_args()
 
     if not torch.cuda.is_available():
@@ -101,10 +118,9 @@ def main():
     os.environ.setdefault("TRITON_CPU_BACKEND_ARCH", "riscv64-qemu")
     os.environ["TRITON_QEMU_PARTITION_WORKERS"] = str(max(1, args.partition_workers))
     os.environ["TRITON_QEMU_PARTITION_AXIS"] = str(args.partition_axis)
-    if args.partition_arg_names:
-        os.environ["TRITON_QEMU_PARTITION_ARG_NAMES"] = args.partition_arg_names
-    else:
-        os.environ.pop("TRITON_QEMU_PARTITION_ARG_NAMES", None)
+    set_partition_env("TRITON_QEMU_PARTITION_ARG_NAMES", args.partition_arg_names)
+    set_partition_env("TRITON_QEMU_PARTITION_DEPENDENCIES", args.partition_dependencies)
+    set_partition_env("TRITON_QEMU_PARTITION_LINKAGES", args.partition_linkages)
 
     flash_attn_root = Path(args.flash_attn_root).resolve()
     artifact_dir = Path(args.artifact_dir).resolve()
