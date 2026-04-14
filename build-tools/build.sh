@@ -67,7 +67,7 @@ fi
 THIRD_PARTY_FOLDER="$GIT_ROOT/third-party"
 SCRIPT_ROOT="$(get_script_root)"
 readonly SCRIPT_NAME="$(basename "$0")"
-readonly ENABLE_PROJECTS="mlir"
+ENABLE_PROJECTS="mlir"
 
 # Initialize variables
 BUILD_TYPE="Release"
@@ -395,6 +395,9 @@ parse_arguments() {
                 ;;
             --enable-cpu-runner)
                 LLVM_BUILD_TARGETS+=";Native;RISCV"
+                if [[ ";${ENABLE_PROJECTS};" != *";clang;"* ]]; then
+                    ENABLE_PROJECTS="${ENABLE_PROJECTS};clang"
+                fi
                 shift
                 ;;
             --build-bishengir-a5)
