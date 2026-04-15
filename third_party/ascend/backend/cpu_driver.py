@@ -986,7 +986,7 @@ int traceNextHeadStoreBypassIndex = 0;
 static ulong traceNextHeadMallocCallerRa = 0;
 static ulong traceNextHeadMallocCallerFp = 0;
 static ulong traceNextHeadMallocCallerSp = 0;
-static ulong traceNextHeadPostBypassResumeRa = 0;
+ulong traceNextHeadPostBypassResumeRa = 0;
 
 __attribute__((used, noinline)) void __triton_trace_next_head_extendhfsf2(
     ulong callerRa, ulong liveFp, ulong liveS11, ulong liveS2, ulong liveS6, ulong liveS7, ulong liveT0, ulong liveS4) {
@@ -1166,38 +1166,53 @@ __attribute__((used, noinline)) void __triton_trace_next_head_post_bypass_extend
 
 __attribute__((used, noinline)) ulong __triton_maybe_bypass_next_head_extend_store(
     ulong callerRa, ulong liveFp, ulong bits) {
-  static const s64 slotOffsets[8] = { -0xc0, -0xb8, -0xb0, -0xa8, -0xbc, -0xb4, -0xac, -0xa4 };
-  ulong resumeRa = 0;
+  int idx = 0;
   s64 slotOffset = 0;
-  if (!traceEnableNextHeadStoreBypass || liveFp == 0 || traceNextHeadStoreBypassIndex >= 8)
+  ulong resumeRa = 0;
+  if (!traceEnableNextHeadStoreBypass || liveFp == 0)
     return 0;
-  slotOffset = slotOffsets[traceNextHeadStoreBypassIndex];
-  traceNextHeadStoreBypassIndex += 1;
+  idx = traceNextHeadStoreBypassIndex;
+  if (idx >= 8) {
+    traceEnableNextHeadStoreBypass = 0;
+    return 0;
+  }
+  traceNextHeadStoreBypassIndex = idx + 1;
+  switch (idx) {
+  case 0:
+    slotOffset = -0xc0;
+    break;
+  case 1:
+    slotOffset = -0xb8;
+    break;
+  case 2:
+    slotOffset = -0xb0;
+    break;
+  case 3:
+    slotOffset = -0xa8;
+    break;
+  case 4:
+    slotOffset = -0xbc;
+    break;
+  case 5:
+    slotOffset = -0xb4;
+    break;
+  case 6:
+    slotOffset = -0xac;
+    break;
+  default:
+    slotOffset = -0xa4;
+    break;
+  }
   resumeRa = callerRa + 4ul;
-  if (traceNextHeadStoreBypassIndex == 4) {
+  if (idx == 3) {
     traceExpectNextHeadPostBypassExtend = 1;
     traceNextHeadPostBypassResumeRa = resumeRa;
   }
-  if (traceNextHeadStoreBypassIndex == 8) {
+  if (idx == 7) {
     resumeRa = callerRa + 0xccul;
-    trace_literal("TRACE next-head-vector-block-skip caller-ra=");
-    trace_hex_u64(callerRa);
-    trace_literal(" resume-ra=");
-    trace_hex_u64(resumeRa);
-    trace_literal("\\n");
-  }
-  if (traceNextHeadStoreBypassIndex >= 8)
     traceEnableNextHeadStoreBypass = 0;
+  }
   *(unsigned int *)((char *)liveFp + slotOffset) = (unsigned int)bits;
-  trace_literal("TRACE next-head-store-bypass caller-ra=");
-  trace_hex_u64(callerRa);
-  trace_literal(" resume-ra=");
-  trace_hex_u64(resumeRa);
-  trace_literal(" slot=");
-  trace_s64(slotOffset);
-  trace_literal(" bits=");
-  trace_hex_u64(bits);
-  trace_literal("\\n");
   return resumeRa;
 }
 """

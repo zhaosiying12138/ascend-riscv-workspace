@@ -372,8 +372,13 @@ def test_riscv_guest_fp16_wrappers_use_register_moves():
     assert "mv a7, s4" in wrapper_src
     assert "call __triton_trace_next_head_extendhfsf2" in wrapper_src
     assert "call __triton_trace_next_head_post_bypass_extendhfsf2" in wrapper_src
-    assert "call __triton_maybe_bypass_next_head_extend_store" in wrapper_src
-    assert "sd a0, 8(sp)" in wrapper_src
+    assert ".extern traceEnableNextHeadStoreBypass" in wrapper_src
+    assert ".extern traceNextHeadStoreBypassIndex" in wrapper_src
+    assert ".extern traceNextHeadPostBypassResumeRa" in wrapper_src
+    assert "call __triton_maybe_bypass_next_head_extend_store" not in wrapper_src
+    assert "bge t2, t4, .Lextendhfsf2_disable_bypass" in wrapper_src
+    assert "sw t0, 0(t3)" in wrapper_src
+    assert "sd t3, 8(sp)" in wrapper_src
 
 
 def test_no_zfh_guest_runner_uses_external_fp16_helpers():
@@ -394,7 +399,7 @@ def test_no_zfh_guest_runner_uses_external_fp16_helpers():
         "qemu_scalar_args": 0,
         "qemu_trailing_launch_args": 3,
         "qemu_launch_arg_layout": "explicit_hivm_grid_only",
-        "qemu_launcher_version": "explicit-hivm-abi-v8",
+        "qemu_launcher_version": "explicit-hivm-abi-v10",
     }
 
     src = ascend_cpu_driver._generate_riscv_guest_src(
@@ -445,17 +450,18 @@ def test_explicit_guest_memref_copy_trace_reads_live_regs_and_rewrites_repaired_
     assert 'trace_literal("TRACE next-head-extend armed-by-malloc-ra=");' in src
     assert 'trace_literal("TRACE next-head-post-bypass-extend resume-ra=");' in src
     assert 'trace_literal("TRACE next-head-post-bypass out-buf base=");' in src
-    assert 'trace_literal("TRACE next-head-vector-block-skip caller-ra=");' in src
     assert 'trace_qword_window("TRACE next-head-extend frame", (const ulong *)(liveFp - 0x150), 16);' in src
     assert "traceTrackLaterNextHead = 1;" in src
     assert "traceEnableNextHeadStoreBypass = 1;" in src
     assert "traceNextHeadStoreBypassIndex = 0;" in src
     assert "traceNextHeadPostBypassResumeRa = resumeRa;" in src
     assert "rewrittenLaterNextHeadRa = callerRa + 8ul;" in src
-    assert "static const s64 slotOffsets[8] = { -0xc0, -0xb8, -0xb0, -0xa8, -0xbc, -0xb4, -0xac, -0xa4 };" in src
+    assert "switch (idx) {" in src
+    assert "case 0:" in src
+    assert "slotOffset = -0xc0;" in src
+    assert "slotOffset = -0xa4;" in src
     assert "resumeRa = callerRa + 4ul;" in src
     assert "resumeRa = callerRa + 0xccul;" in src
-    assert 'trace_literal("TRACE next-head-store-bypass caller-ra=");' in src
     assert 'trace_literal("TRACE next-head-malloc-rewrite caller-ra=");' in src
     assert "ulong mapSize = size == 0 ? 1 : size;" in src
 
