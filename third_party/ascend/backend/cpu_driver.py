@@ -598,7 +598,7 @@ int traceEnableNextHeadStoreBypass = 0;
 int traceNextHeadStoreBypassIndex = 0;
 
 __attribute__((used, noinline)) void __triton_trace_next_head_extendhfsf2(
-    ulong callerRa, ulong liveFp, ulong liveS11, ulong liveS2, ulong liveS6, ulong liveS7, ulong liveT0) {
+    ulong callerRa, ulong liveFp, ulong liveS11, ulong liveS2, ulong liveS6, ulong liveS7, ulong liveT0, ulong liveS4) {
   (void)callerRa;
   (void)liveFp;
   (void)liveS11;
@@ -606,10 +606,11 @@ __attribute__((used, noinline)) void __triton_trace_next_head_extendhfsf2(
   (void)liveS6;
   (void)liveS7;
   (void)liveT0;
+  (void)liveS4;
 }
 
 __attribute__((used, noinline)) void __triton_trace_next_head_post_bypass_extendhfsf2(
-    ulong callerRa, ulong liveFp, ulong liveS11, ulong liveS2, ulong liveS6, ulong liveS7, ulong liveT0) {
+    ulong callerRa, ulong liveFp, ulong liveS11, ulong liveS2, ulong liveS6, ulong liveS7, ulong liveT0, ulong liveS4) {
   (void)callerRa;
   (void)liveFp;
   (void)liveS11;
@@ -617,6 +618,7 @@ __attribute__((used, noinline)) void __triton_trace_next_head_post_bypass_extend
   (void)liveS6;
   (void)liveS7;
   (void)liveT0;
+  (void)liveS4;
 }
 
 __attribute__((used, noinline)) ulong __triton_maybe_bypass_next_head_extend_store(
@@ -987,7 +989,7 @@ static ulong traceNextHeadMallocCallerSp = 0;
 static ulong traceNextHeadPostBypassResumeRa = 0;
 
 __attribute__((used, noinline)) void __triton_trace_next_head_extendhfsf2(
-    ulong callerRa, ulong liveFp, ulong liveS11, ulong liveS2, ulong liveS6, ulong liveS7, ulong liveT0) {
+    ulong callerRa, ulong liveFp, ulong liveS11, ulong liveS2, ulong liveS6, ulong liveS7, ulong liveT0, ulong liveS4) {
   char *allocBase = (char *)0;
   ulong allocSize = 0;
   ulong allocOffset = 0;
@@ -1019,6 +1021,8 @@ __attribute__((used, noinline)) void __triton_trace_next_head_extendhfsf2(
   trace_hex_u64(liveS7);
   trace_literal(" t0=");
   trace_hex_u64(liveT0);
+  trace_literal(" s4=");
+  trace_hex_u64(liveS4);
   trace_literal("\\n");
   if (liveFp == 0) {
     trace_literal("TRACE next-head-extend missing-fp\\n");
@@ -1068,10 +1072,23 @@ __attribute__((used, noinline)) void __triton_trace_next_head_extendhfsf2(
     trace_hex_u64(liveS11);
     trace_literal("\\n");
   }
+  if (liveS4 != 0 && lookup_allocation((void *)liveS4, &allocBase, &allocSize, &allocOffset)) {
+    trace_literal("TRACE next-head-extend out-buf base=");
+    trace_hex_u64((ulong)allocBase);
+    trace_literal(" size=");
+    trace_u64(allocSize);
+    trace_literal(" offset=");
+    trace_u64(allocOffset);
+    trace_literal("\\n");
+  } else {
+    trace_literal("TRACE next-head-extend out-buf-untracked=");
+    trace_hex_u64(liveS4);
+    trace_literal("\\n");
+  }
 }
 
 __attribute__((used, noinline)) void __triton_trace_next_head_post_bypass_extendhfsf2(
-    ulong callerRa, ulong liveFp, ulong liveS11, ulong liveS2, ulong liveS6, ulong liveS7, ulong liveT0) {
+    ulong callerRa, ulong liveFp, ulong liveS11, ulong liveS2, ulong liveS6, ulong liveS7, ulong liveT0, ulong liveS4) {
   char *allocBase = (char *)0;
   ulong allocSize = 0;
   ulong allocOffset = 0;
@@ -1098,6 +1115,8 @@ __attribute__((used, noinline)) void __triton_trace_next_head_post_bypass_extend
   trace_hex_u64(liveS7);
   trace_literal(" t0=");
   trace_hex_u64(liveT0);
+  trace_literal(" s4=");
+  trace_hex_u64(liveS4);
   trace_literal("\\n");
   if (liveFp == 0) {
     trace_literal("TRACE next-head-post-bypass missing-fp\\n");
@@ -1130,6 +1149,19 @@ __attribute__((used, noinline)) void __triton_trace_next_head_post_bypass_extend
     trace_hex_u64(liveS11);
     trace_literal("\\n");
   }
+  if (liveS4 != 0 && lookup_allocation((void *)liveS4, &allocBase, &allocSize, &allocOffset)) {
+    trace_literal("TRACE next-head-post-bypass out-buf base=");
+    trace_hex_u64((ulong)allocBase);
+    trace_literal(" size=");
+    trace_u64(allocSize);
+    trace_literal(" offset=");
+    trace_u64(allocOffset);
+    trace_literal("\\n");
+  } else {
+    trace_literal("TRACE next-head-post-bypass out-buf-untracked=");
+    trace_hex_u64(liveS4);
+    trace_literal("\\n");
+  }
 }
 
 __attribute__((used, noinline)) ulong __triton_maybe_bypass_next_head_extend_store(
@@ -1145,6 +1177,14 @@ __attribute__((used, noinline)) ulong __triton_maybe_bypass_next_head_extend_sto
   if (traceNextHeadStoreBypassIndex == 4) {
     traceExpectNextHeadPostBypassExtend = 1;
     traceNextHeadPostBypassResumeRa = resumeRa;
+  }
+  if (traceNextHeadStoreBypassIndex == 8) {
+    resumeRa = callerRa + 0xccul;
+    trace_literal("TRACE next-head-vector-block-skip caller-ra=");
+    trace_hex_u64(callerRa);
+    trace_literal(" resume-ra=");
+    trace_hex_u64(resumeRa);
+    trace_literal("\\n");
   }
   if (traceNextHeadStoreBypassIndex >= 8)
     traceEnableNextHeadStoreBypass = 0;

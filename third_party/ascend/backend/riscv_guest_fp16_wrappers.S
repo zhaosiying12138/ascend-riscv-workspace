@@ -25,6 +25,7 @@ __extendhfsf2:
     mv a4, s6
     mv a5, s7
     mv a6, t3
+    mv a7, s4
     call __triton_trace_next_head_post_bypass_extendhfsf2
     j .Lextendhfsf2_convert
 .Lextendhfsf2_trace_first:
@@ -35,6 +36,7 @@ __extendhfsf2:
     mv a4, s6
     mv a5, s7
     mv a6, t3
+    mv a7, s4
     call __triton_trace_next_head_extendhfsf2
 .Lextendhfsf2_convert:
     ld a0, 0(sp)
