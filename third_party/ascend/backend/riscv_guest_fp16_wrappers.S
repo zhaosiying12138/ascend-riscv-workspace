@@ -4,11 +4,11 @@
 __extendhfsf2:
     addi sp, sp, -16
     sd ra, 8(sp)
-    fsw fa0, 0(sp)
-    lhu a0, 0(sp)
+    fmv.x.w a0, fa0
+    slli a0, a0, 48
+    srli a0, a0, 48
     call __triton_riscv_extendhfsf2_bits
-    sw a0, 0(sp)
-    flw fa0, 0(sp)
+    fmv.w.x fa0, a0
     ld ra, 8(sp)
     addi sp, sp, 16
     ret
@@ -19,11 +19,9 @@ __extendhfsf2:
 __truncsfhf2:
     addi sp, sp, -16
     sd ra, 8(sp)
-    fsw fa0, 0(sp)
-    lw a0, 0(sp)
+    fmv.x.w a0, fa0
     call __triton_riscv_truncsfhf2_bits
-    sw a0, 0(sp)
-    flw fa0, 0(sp)
+    fmv.w.x fa0, a0
     ld ra, 8(sp)
     addi sp, sp, 16
     ret

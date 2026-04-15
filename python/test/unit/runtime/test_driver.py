@@ -357,6 +357,18 @@ def test_riscv_guest_helper_sources_gate_on_zfh():
     assert ascend_cpu_driver._get_riscv_guest_helper_sources(with_zfh) == []
 
 
+def test_riscv_guest_fp16_wrappers_use_register_moves():
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    no_zfh = {"target_features": "+m,+a,+f,+d,+c,+v,+zvl512b"}
+    wrapper_src = ascend_cpu_driver._get_riscv_guest_helper_sources(no_zfh)[2].read_text()
+
+    assert "fmv.x.w a0, fa0" in wrapper_src
+    assert "fmv.w.x fa0, a0" in wrapper_src
+    assert "fsw fa0" not in wrapper_src
+    assert "flw fa0" not in wrapper_src
+
+
 def test_no_zfh_guest_runner_uses_external_fp16_helpers():
     from triton.backends.ascend import cpu_driver as ascend_cpu_driver
 
@@ -375,7 +387,7 @@ def test_no_zfh_guest_runner_uses_external_fp16_helpers():
         "qemu_scalar_args": 0,
         "qemu_trailing_launch_args": 3,
         "qemu_launch_arg_layout": "explicit_hivm_grid_only",
-        "qemu_launcher_version": "explicit-hivm-abi-v3",
+        "qemu_launcher_version": "explicit-hivm-abi-v4",
     }
 
     src = ascend_cpu_driver._generate_riscv_guest_src(
