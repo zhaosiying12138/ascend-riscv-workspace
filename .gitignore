@@ -1,5 +1,6 @@
 .humanize/
 __pycache__/
+.codex
 
 # Workspace repositories managed outside this orchestration repo.
 /triton-ascend/
