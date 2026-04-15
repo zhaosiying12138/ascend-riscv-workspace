@@ -478,11 +478,30 @@ def _generate_riscv_explicit_hivm_guest_src(signature_items, kernel_name: str, p
     if launch_arg_index == 3:
         kernel_call = f"  {kernel_name}({', '.join(call_args)});"
     else:
+        trace_program_id_before = ""
+        trace_program_id_after = ""
+        if guest_trace_enabled:
+            trace_program_id_before = """        trace_literal("TRACE program-id=");
+        trace_u64((ulong)program_id_x);
+        trace_literal(",");
+        trace_u64((ulong)program_id_y);
+        trace_literal(",");
+        trace_u64((ulong)program_id_z);
+        trace_literal("\\n");
+"""
+            trace_program_id_after = """        trace_literal("TRACE program-done=");
+        trace_u64((ulong)program_id_x);
+        trace_literal(",");
+        trace_u64((ulong)program_id_y);
+        trace_literal(",");
+        trace_u64((ulong)program_id_z);
+        trace_literal("\\n");
+"""
         kernel_call = f"""  for (unsigned int program_id_z = 0; program_id_z < grid_z; ++program_id_z) {{
     for (unsigned int program_id_y = 0; program_id_y < grid_y; ++program_id_y) {{
       for (unsigned int program_id_x = 0; program_id_x < grid_x; ++program_id_x) {{
-        {kernel_name}({", ".join(call_args)});
-      }}
+{trace_program_id_before}        {kernel_name}({", ".join(call_args)});
+{trace_program_id_after}      }}
     }}
   }}"""
 
