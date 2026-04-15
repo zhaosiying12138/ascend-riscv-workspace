@@ -109,6 +109,26 @@ def main():
         default="",
         help="JSON array describing producer/consumer partition linkages",
     )
+    parser.add_argument(
+        "--qemu-executable",
+        default="",
+        help="Optional qemu-riscv64 executable override for the public CPU backend path",
+    )
+    parser.add_argument(
+        "--qemu-cpu",
+        default="",
+        help="Optional QEMU CPU model/property string passed through the public CPU backend path",
+    )
+    parser.add_argument(
+        "--qemu-sysroot",
+        default="",
+        help="Optional QEMU sysroot override for the public CPU backend path",
+    )
+    parser.add_argument(
+        "--guest-trace",
+        action="store_true",
+        help="Enable guest-side trace logging for QEMU public-path reruns",
+    )
     args = parser.parse_args()
 
     if not torch.cuda.is_available():
@@ -121,6 +141,11 @@ def main():
     set_partition_env("TRITON_QEMU_PARTITION_ARG_NAMES", args.partition_arg_names)
     set_partition_env("TRITON_QEMU_PARTITION_DEPENDENCIES", args.partition_dependencies)
     set_partition_env("TRITON_QEMU_PARTITION_LINKAGES", args.partition_linkages)
+    set_partition_env("TRITON_QEMU_EXECUTABLE", args.qemu_executable)
+    set_partition_env("TRITON_QEMU_CPU", args.qemu_cpu)
+    set_partition_env("TRITON_QEMU_SYSROOT", args.qemu_sysroot)
+    if args.guest_trace:
+        os.environ["TRITON_QEMU_GUEST_TRACE"] = "1"
 
     flash_attn_root = Path(args.flash_attn_root).resolve()
     artifact_dir = Path(args.artifact_dir).resolve()
