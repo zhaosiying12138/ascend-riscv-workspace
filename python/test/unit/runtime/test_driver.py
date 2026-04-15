@@ -323,15 +323,26 @@ def test_guest_malloc_return_site_rewrite_matches_second_head_zero_fill_skip():
     assert ascend_cpu_driver._guest_malloc_return_site_rewrite(32832, 0x13A94) is None
 
 
-def _make_partition_test_metadata(tmp_path, *, hash_value="partitionhash", arg_names=None, dependencies=None, linkages=None):
+def _make_partition_test_metadata(
+    tmp_path,
+    *,
+    hash_value="partitionhash",
+    arg_names=None,
+    dependencies=None,
+    linkages=None,
+    workers=2,
+    axis=0,
+    arg_indices_json="",
+):
     arg_names = arg_names if arg_names is not None else ["Q", "K", "V", "Out", "Lse", "TMP"]
     dependencies = dependencies if dependencies is not None else []
     linkages = linkages if linkages is not None else []
     return {
         "hash": hash_value,
         "emit_artifacts_dir": str(tmp_path),
-        "qemu_partition_workers": 2,
-        "qemu_partition_axis": 0,
+        "qemu_partition_workers": workers,
+        "qemu_partition_axis": axis,
+        "qemu_partition_arg_indices_json": arg_indices_json,
         "qemu_partition_arg_names_json": json.dumps(arg_names),
         "qemu_partition_dependencies_json": json.dumps(dependencies),
         "qemu_partition_linkages_json": json.dumps(linkages),
@@ -705,6 +716,244 @@ def test_partition_malformed_linkage_emits_rejection_artifact(monkeypatch, tmp_p
     rejection = json.loads((tmp_path / "malformedlinkhash" / "partition_rejection.json").read_text())
     assert rejection["code"] == "invalid_partition_linkage_record"
     assert rejection["details"]["missing_fields"] == ["producer_partition"]
+
+
+def test_partition_non_integer_worker_emits_rejection_artifact(monkeypatch, tmp_path):
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    signature_items = [
+        ("Q", "*fp16"),
+        ("K", "*fp16"),
+        ("V", "*fp16"),
+        ("Out", "*fp16"),
+        ("Lse", "*fp32"),
+        ("TMP", "*fp32"),
+        ("nheads", "i32"),
+    ]
+    packed_metadata = _make_partition_test_metadata(
+        tmp_path,
+        hash_value="stringworkerhash",
+        workers="two",
+    )
+    launch_calls = []
+
+    monkeypatch.setattr(ascend_cpu_driver, "_materialize_prebuilt_elf", lambda *_: "/tmp/fake.elf")
+    monkeypatch.setattr(
+        ascend_cpu_driver,
+        "_launch_single_riscv_partition",
+        lambda *args, **kwargs: launch_calls.append((args, kwargs)),
+    )
+
+    launcher = ascend_cpu_driver.make_riscv_qemu_launcher(signature_items, "_fwd_kernel")
+    with pytest.raises(RuntimeError, match="qemu_partition_workers"):
+        launcher(1, 2, 1, None, b"elf", packed_metadata, None, None, None, *_make_partition_test_inputs())
+
+    rejection = json.loads((tmp_path / "stringworkerhash" / "partition_rejection.json").read_text())
+    assert rejection["code"] == "invalid_partition_worker_count"
+    assert rejection["partition_count"] is None
+    assert rejection["partition_count_raw"] == "two"
+    assert launch_calls == []
+
+
+def test_partition_zero_worker_emits_rejection_artifact_without_launch(monkeypatch, tmp_path):
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    signature_items = [
+        ("Q", "*fp16"),
+        ("K", "*fp16"),
+        ("V", "*fp16"),
+        ("Out", "*fp16"),
+        ("Lse", "*fp32"),
+        ("TMP", "*fp32"),
+        ("nheads", "i32"),
+    ]
+    packed_metadata = _make_partition_test_metadata(
+        tmp_path,
+        hash_value="zeroworkerhash",
+        workers=0,
+    )
+    launch_calls = []
+
+    monkeypatch.setattr(ascend_cpu_driver, "_materialize_prebuilt_elf", lambda *_: "/tmp/fake.elf")
+    monkeypatch.setattr(
+        ascend_cpu_driver,
+        "_launch_single_riscv_partition",
+        lambda *args, **kwargs: launch_calls.append((args, kwargs)),
+    )
+
+    launcher = ascend_cpu_driver.make_riscv_qemu_launcher(signature_items, "_fwd_kernel")
+    with pytest.raises(RuntimeError, match="at least 1"):
+        launcher(1, 2, 1, None, b"elf", packed_metadata, None, None, None, *_make_partition_test_inputs())
+
+    rejection = json.loads((tmp_path / "zeroworkerhash" / "partition_rejection.json").read_text())
+    assert rejection["code"] == "invalid_partition_worker_count"
+    assert rejection["partition_count"] == 0
+    assert rejection["details"]["value"] == 0
+    assert launch_calls == []
+
+
+def test_partition_negative_worker_emits_rejection_artifact_without_launch(monkeypatch, tmp_path):
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    signature_items = [
+        ("Q", "*fp16"),
+        ("K", "*fp16"),
+        ("V", "*fp16"),
+        ("Out", "*fp16"),
+        ("Lse", "*fp32"),
+        ("TMP", "*fp32"),
+        ("nheads", "i32"),
+    ]
+    packed_metadata = _make_partition_test_metadata(
+        tmp_path,
+        hash_value="negworkerhash",
+        workers=-1,
+    )
+    launch_calls = []
+
+    monkeypatch.setattr(ascend_cpu_driver, "_materialize_prebuilt_elf", lambda *_: "/tmp/fake.elf")
+    monkeypatch.setattr(
+        ascend_cpu_driver,
+        "_launch_single_riscv_partition",
+        lambda *args, **kwargs: launch_calls.append((args, kwargs)),
+    )
+
+    launcher = ascend_cpu_driver.make_riscv_qemu_launcher(signature_items, "_fwd_kernel")
+    with pytest.raises(RuntimeError, match="at least 1"):
+        launcher(1, 2, 1, None, b"elf", packed_metadata, None, None, None, *_make_partition_test_inputs())
+
+    rejection = json.loads((tmp_path / "negworkerhash" / "partition_rejection.json").read_text())
+    assert rejection["code"] == "invalid_partition_worker_count"
+    assert rejection["partition_count"] == -1
+    assert rejection["details"]["value"] == -1
+    assert launch_calls == []
+
+
+def test_partition_malformed_arg_indices_emit_rejection_artifact(monkeypatch, tmp_path):
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    signature_items = [
+        ("Q", "*fp16"),
+        ("K", "*fp16"),
+        ("V", "*fp16"),
+        ("Out", "*fp16"),
+        ("Lse", "*fp32"),
+        ("TMP", "*fp32"),
+        ("nheads", "i32"),
+    ]
+    packed_metadata = _make_partition_test_metadata(
+        tmp_path,
+        hash_value="badindiceshash",
+        arg_names=[],
+        arg_indices_json=json.dumps(["abc"]),
+    )
+
+    monkeypatch.setattr(ascend_cpu_driver, "_materialize_prebuilt_elf", lambda *_: "/tmp/fake.elf")
+    monkeypatch.setattr(ascend_cpu_driver, "_launch_single_riscv_partition", lambda *args, **kwargs: None)
+
+    launcher = ascend_cpu_driver.make_riscv_qemu_launcher(signature_items, "_fwd_kernel")
+    with pytest.raises(RuntimeError, match="non-negative JSON integer"):
+        launcher(1, 2, 1, None, b"elf", packed_metadata, None, None, None, *_make_partition_test_inputs())
+
+    rejection = json.loads((tmp_path / "badindiceshash" / "partition_rejection.json").read_text())
+    assert rejection["code"] == "invalid_partition_arg_indices"
+    assert rejection["partition_arg_indices"] == ["abc"]
+
+
+def test_partition_malformed_axis_emits_rejection_artifact(monkeypatch, tmp_path):
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    signature_items = [
+        ("Other", "*fp16"),
+        ("nheads", "i32"),
+    ]
+    packed_metadata = _make_partition_test_metadata(
+        tmp_path,
+        hash_value="badaxishash",
+        arg_names=[],
+        axis="bad",
+        arg_indices_json=json.dumps([0]),
+    )
+
+    monkeypatch.setattr(ascend_cpu_driver, "_materialize_prebuilt_elf", lambda *_: "/tmp/fake.elf")
+    monkeypatch.setattr(ascend_cpu_driver, "_launch_single_riscv_partition", lambda *args, **kwargs: None)
+
+    launcher = ascend_cpu_driver.make_riscv_qemu_launcher(signature_items, "_fwd_kernel")
+    with pytest.raises(RuntimeError, match="qemu_partition_axis"):
+        launcher(1, 2, 1, None, b"elf", packed_metadata, None, None, None, torch.zeros((1, 8, 2, 16)), 2)
+
+    rejection = json.loads((tmp_path / "badaxishash" / "partition_rejection.json").read_text())
+    assert rejection["code"] == "invalid_partition_axis_metadata"
+    assert rejection["partition_axis"] is None
+    assert rejection["partition_axis_raw"] == "bad"
+
+
+def test_partition_non_integral_dependency_emits_rejection_artifact(monkeypatch, tmp_path):
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    signature_items = [
+        ("Q", "*fp16"),
+        ("K", "*fp16"),
+        ("V", "*fp16"),
+        ("Out", "*fp16"),
+        ("Lse", "*fp32"),
+        ("TMP", "*fp32"),
+        ("nheads", "i32"),
+    ]
+    packed_metadata = _make_partition_test_metadata(
+        tmp_path,
+        hash_value="floatdephash",
+        dependencies=[[0.5, 1]],
+    )
+
+    monkeypatch.setattr(ascend_cpu_driver, "_materialize_prebuilt_elf", lambda *_: "/tmp/fake.elf")
+    monkeypatch.setattr(ascend_cpu_driver, "_launch_single_riscv_partition", lambda *args, **kwargs: None)
+
+    launcher = ascend_cpu_driver.make_riscv_qemu_launcher(signature_items, "_fwd_kernel")
+    with pytest.raises(RuntimeError, match="non-negative JSON integer"):
+        launcher(1, 2, 1, None, b"elf", packed_metadata, None, None, None, *_make_partition_test_inputs())
+
+    rejection = json.loads((tmp_path / "floatdephash" / "partition_rejection.json").read_text())
+    assert rejection["code"] == "invalid_partition_dependency_record"
+    assert rejection["details"]["field"] == "producer_partition"
+
+
+def test_partition_non_integral_linkage_emits_rejection_artifact(monkeypatch, tmp_path):
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    signature_items = [
+        ("Q", "*fp16"),
+        ("K", "*fp16"),
+        ("V", "*fp16"),
+        ("Out", "*fp16"),
+        ("Lse", "*fp32"),
+        ("TMP", "*fp32"),
+        ("nheads", "i32"),
+    ]
+    packed_metadata = _make_partition_test_metadata(
+        tmp_path,
+        hash_value="floatlinkhash",
+        dependencies=[[0, 1]],
+        linkages=[
+            {
+                "producer_partition": 0,
+                "consumer_partition": 1,
+                "producer_arg_index": 0.75,
+                "consumer_arg_index": 0,
+            }
+        ],
+    )
+
+    monkeypatch.setattr(ascend_cpu_driver, "_materialize_prebuilt_elf", lambda *_: "/tmp/fake.elf")
+    monkeypatch.setattr(ascend_cpu_driver, "_launch_single_riscv_partition", lambda *args, **kwargs: None)
+
+    launcher = ascend_cpu_driver.make_riscv_qemu_launcher(signature_items, "_fwd_kernel")
+    with pytest.raises(RuntimeError, match="non-negative JSON integer"):
+        launcher(1, 2, 1, None, b"elf", packed_metadata, None, None, None, *_make_partition_test_inputs())
+
+    rejection = json.loads((tmp_path / "floatlinkhash" / "partition_rejection.json").read_text())
+    assert rejection["code"] == "invalid_partition_linkage_record"
+    assert rejection["details"]["field"] == "producer_arg_index"
 
 
 def test_llvm_path_falls_back_to_standalone_install(monkeypatch, tmp_path):

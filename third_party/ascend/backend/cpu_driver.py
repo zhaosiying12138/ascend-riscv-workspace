@@ -23,6 +23,7 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import numbers
 import tempfile
 import os
 import sysconfig
@@ -276,6 +277,52 @@ def _raise_partition_rejection(code: str, message: str, **details):
     raise PartitionRejectionError(code, message, details)
 
 
+def _parse_partition_metadata_json(raw_value, default, *, field_name: str):
+    try:
+        return _parse_partition_json(raw_value, default)
+    except json.JSONDecodeError as error:
+        _raise_partition_rejection(
+            "invalid_partition_json",
+            f"Invalid partition JSON in '{field_name}': {error}",
+            field=field_name,
+            raw_value=raw_value,
+            error=str(error),
+        )
+
+
+def _partition_artifact_json_value(raw_value, default):
+    try:
+        return _parse_partition_json(raw_value, default)
+    except json.JSONDecodeError:
+        return raw_value if raw_value not in (None, "") else default
+
+
+def _partition_artifact_int_value(value, default=None):
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        return default
+    return int(value)
+
+
+def _coerce_partition_integer(
+    value,
+    *,
+    field_name: str,
+    code: str,
+    record_index=None,
+    record=None,
+):
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        _raise_partition_rejection(
+            code,
+            f"Partition field '{field_name}' must be a non-negative JSON integer",
+            field=field_name,
+            record_index=record_index,
+            record=record,
+            value=value,
+        )
+    return int(value)
+
+
 def _partition_arg_descriptor_map(packed_metadata):
     descriptors = packed_metadata.get("arg_descriptors", [])
     return {
@@ -305,12 +352,16 @@ def _emit_partition_rejection_artifact(
     payload = {
         "code": error.code,
         "message": str(error),
-        "partition_count": partition_count,
-        "partition_axis": int(packed_metadata.get("qemu_partition_axis", 0)),
-        "partition_arg_names": _parse_partition_json(
+        "partition_count": _partition_artifact_int_value(partition_count),
+        "partition_count_raw": packed_metadata.get("qemu_partition_workers", 1),
+        "partition_axis": _partition_artifact_int_value(
+            packed_metadata.get("qemu_partition_axis", 0)
+        ),
+        "partition_axis_raw": packed_metadata.get("qemu_partition_axis", 0),
+        "partition_arg_names": _partition_artifact_json_value(
             packed_metadata.get("qemu_partition_arg_names_json", ""), []
         ),
-        "partition_arg_indices": _parse_partition_json(
+        "partition_arg_indices": _partition_artifact_json_value(
             packed_metadata.get("qemu_partition_arg_indices_json", ""), []
         ),
         "dependencies": dependencies,
@@ -326,10 +377,18 @@ def _emit_partition_rejection_artifact(
 
 
 def _get_partition_arg_indices(signature_items, packed_metadata):
-    raw_names = _parse_partition_json(
-        packed_metadata.get("qemu_partition_arg_names_json", ""), []
+    raw_names = _parse_partition_metadata_json(
+        packed_metadata.get("qemu_partition_arg_names_json", ""),
+        [],
+        field_name="qemu_partition_arg_names_json",
     )
     if raw_names:
+        if not isinstance(raw_names, list) or any(not isinstance(name, str) for name in raw_names):
+            _raise_partition_rejection(
+                "invalid_partition_arg_names",
+                "Partition arg names metadata must be a JSON array of strings",
+                raw_value=raw_names,
+            )
         arg_descriptors = packed_metadata.get("arg_descriptors", [])
         name_to_index = {
             desc["name"]: int(desc["arg_index"])
@@ -344,11 +403,28 @@ def _get_partition_arg_indices(signature_items, packed_metadata):
                 missing=missing,
             )
         return {name_to_index[name] for name in raw_names}
-    raw_indices = _parse_partition_json(
-        packed_metadata.get("qemu_partition_arg_indices_json", ""), []
+    raw_indices = _parse_partition_metadata_json(
+        packed_metadata.get("qemu_partition_arg_indices_json", ""),
+        [],
+        field_name="qemu_partition_arg_indices_json",
     )
     if raw_indices:
-        indices = {int(idx) for idx in raw_indices}
+        if not isinstance(raw_indices, list):
+            _raise_partition_rejection(
+                "invalid_partition_arg_indices",
+                "Partition arg indices metadata must be a JSON array of non-negative integers",
+                raw_value=raw_indices,
+            )
+        indices = {
+            _coerce_partition_non_negative_int(
+                idx,
+                field_name="arg_index",
+                code="invalid_partition_arg_indices",
+                record_index=record_index,
+                record=raw_indices,
+            )
+            for record_index, idx in enumerate(raw_indices)
+        }
         invalid = sorted(idx for idx in indices if idx < 0 or idx >= len(signature_items))
         if invalid:
             _raise_partition_rejection(
@@ -372,8 +448,19 @@ def _compute_partition_slice(dim_size: int, partition_id: int, partition_count: 
     return start, part_size
 
 
+def _resolve_partition_default_axis(packed_metadata):
+    axis = _coerce_partition_non_negative_int(
+        packed_metadata.get("qemu_partition_axis", 0),
+        field_name="qemu_partition_axis",
+        code="invalid_partition_axis_metadata",
+        record_index=None,
+        record={"qemu_partition_axis": packed_metadata.get("qemu_partition_axis", 0)},
+    )
+    return axis
+
+
 def _resolve_partition_axis(arg_index: int, tensor: torch.Tensor, packed_metadata):
-    default_axis = int(packed_metadata.get("qemu_partition_axis", 0))
+    default_axis = _resolve_partition_default_axis(packed_metadata)
     descriptor = _partition_arg_descriptor_map(packed_metadata).get(arg_index, {})
     arg_name = str(descriptor.get("name") or descriptor.get("arg_key") or "").lower()
     if arg_name in {"q", "k", "v", "out"} and tensor.dim() > 2:
@@ -417,8 +504,26 @@ def _slice_tensor_partition(tensor: torch.Tensor, axis: int, partition_id: int, 
     return tensor.narrow(axis, start, part_size)
 
 
+def _resolve_partition_worker_count(packed_metadata):
+    partition_count = _coerce_partition_integer(
+        packed_metadata.get("qemu_partition_workers", 1),
+        field_name="qemu_partition_workers",
+        code="invalid_partition_worker_count",
+        record_index=None,
+        record={"qemu_partition_workers": packed_metadata.get("qemu_partition_workers", 1)},
+    )
+    if partition_count < 1:
+        _raise_partition_rejection(
+            "invalid_partition_worker_count",
+            "Partition worker count must be at least 1",
+            field="qemu_partition_workers",
+            value=partition_count,
+        )
+    return partition_count
+
+
 def _build_partition_execution_plan(signature_items, args, packed_metadata, gridX, gridY, gridZ):
-    partition_count = int(packed_metadata.get("qemu_partition_workers", 1))
+    partition_count = _resolve_partition_worker_count(packed_metadata)
     partition_arg_indices = sorted(_get_partition_arg_indices(signature_items, packed_metadata))
     partition_arg_names = [
         _partition_arg_display_name(arg_index, packed_metadata) for arg_index in partition_arg_indices
@@ -536,16 +641,13 @@ def _build_partition_execution_plan(signature_items, args, packed_metadata, grid
 
 
 def _coerce_partition_non_negative_int(value, *, field_name: str, code: str, record_index: int, record):
-    try:
-        coerced = int(value)
-    except (TypeError, ValueError) as error:
-        _raise_partition_rejection(
-            code,
-            f"Partition field '{field_name}' must be an integer",
-            field=field_name,
-            record_index=record_index,
-            record=record,
-        )
+    coerced = _coerce_partition_integer(
+        value,
+        field_name=field_name,
+        code=code,
+        record_index=record_index,
+        record=record,
+    )
     if coerced < 0:
         _raise_partition_rejection(
             code,
@@ -3297,34 +3399,26 @@ def make_riscv_qemu_launcher(signature_items, kernel_name):
         else:
             asm_src = _normalize_asm_source(cu_function)
             elf_path = _compile_riscv_guest_elf(asm_src, signature_items, packed_metadata)
-        partition_count = int(packed_metadata.get("qemu_partition_workers", 1))
-        try:
-            raw_dependencies = _parse_partition_json(
-                packed_metadata.get("qemu_partition_dependencies_json", ""), []
-            )
-            raw_linkages = _parse_partition_json(
-                packed_metadata.get("qemu_partition_linkages_json", ""), []
-            )
-        except json.JSONDecodeError as error:
-            rejection = PartitionRejectionError(
-                "invalid_partition_json",
-                f"Invalid partition JSON metadata: {error}",
-                {"error": str(error)},
-            )
-            _emit_partition_rejection_artifact(
-                packed_metadata, rejection, partition_count, [], []
-            )
-            raise RuntimeError(str(rejection)) from error
-
-        if partition_count <= 1:
-            _launch_single_riscv_partition(
-                elf_path, signature_items, packed_metadata, args, 0, gridX, gridY, gridZ
-            )
-            return
-
+        partition_count = packed_metadata.get("qemu_partition_workers", 1)
         dependencies = []
         linkages = []
         try:
+            partition_count = _resolve_partition_worker_count(packed_metadata)
+            raw_dependencies = _parse_partition_metadata_json(
+                packed_metadata.get("qemu_partition_dependencies_json", ""),
+                [],
+                field_name="qemu_partition_dependencies_json",
+            )
+            raw_linkages = _parse_partition_metadata_json(
+                packed_metadata.get("qemu_partition_linkages_json", ""),
+                [],
+                field_name="qemu_partition_linkages_json",
+            )
+            if partition_count == 1:
+                _launch_single_riscv_partition(
+                    elf_path, signature_items, packed_metadata, args, 0, gridX, gridY, gridZ
+                )
+                return
             dependencies = _normalize_partition_dependencies(raw_dependencies)
             linkages = _normalize_partition_linkages(raw_linkages)
             partition_args_by_id, partition_plan = _build_partition_execution_plan(
