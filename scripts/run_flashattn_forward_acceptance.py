@@ -10,6 +10,10 @@ from pathlib import Path
 
 import torch
 
+DEFAULT_ABS_TOL = 1e-2
+DEFAULT_REL_TOL = 20.0
+EXPECTED_ACCEPTANCE_CASES = 2
+
 
 def load_flash_attn_module(flash_attn_root: Path):
     module_path = flash_attn_root / "flash_attn" / "flash_attn_triton.py"
@@ -54,7 +58,68 @@ def emit_case_artifacts(mod, case_dir: Path):
         kernel.run = original_run
 
 
-def run_case(mod, artifact_dir: Path, causal: bool):
+def result_passes_thresholds(max_abs_err: float, max_rel_err: float, abs_tol: float, rel_tol: float) -> bool:
+    return max_abs_err <= abs_tol and max_rel_err <= rel_tol
+
+
+def build_validation_result(
+    artifact_dir: Path,
+    causal: bool,
+    dtype: str,
+    shape: list[int],
+    max_abs_err: float,
+    max_rel_err: float,
+    abs_tol: float,
+    rel_tol: float,
+):
+    return {
+        "causal": causal,
+        "shape": shape,
+        "dtype": dtype,
+        "artifact_dir": str(artifact_dir),
+        "max_abs_err": max_abs_err,
+        "max_rel_err": max_rel_err,
+        "abs_threshold": abs_tol,
+        "rel_threshold": rel_tol,
+        "pass": result_passes_thresholds(max_abs_err, max_rel_err, abs_tol, rel_tol),
+        "completed": True,
+    }
+
+
+def build_case_error_result(artifact_dir: Path, causal: bool, abs_tol: float, rel_tol: float, error: Exception):
+    return {
+        "causal": causal,
+        "artifact_dir": str(artifact_dir),
+        "abs_threshold": abs_tol,
+        "rel_threshold": rel_tol,
+        "pass": False,
+        "completed": False,
+        "error": f"{type(error).__name__}: {error}",
+    }
+
+
+def write_summary(artifact_dir: Path, results: list[dict], abs_tol: float, rel_tol: float):
+    completed_cases = sum(1 for result in results if result.get("completed"))
+    summary = {
+        "abs_threshold": abs_tol,
+        "rel_threshold": rel_tol,
+        "expected_cases": EXPECTED_ACCEPTANCE_CASES,
+        "completed_cases": completed_cases,
+        "pass": completed_cases == EXPECTED_ACCEPTANCE_CASES and all(result.get("pass", False) for result in results),
+        "results": results,
+    }
+    (artifact_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+    return summary
+
+
+def configure_guest_trace_env(enabled: bool):
+    if enabled:
+        os.environ["TRITON_QEMU_GUEST_TRACE"] = "1"
+    else:
+        os.environ.pop("TRITON_QEMU_GUEST_TRACE", None)
+
+
+def run_case(mod, artifact_dir: Path, causal: bool, abs_tol: float, rel_tol: float):
     batch, heads, seqlen, d = 1, 2, 128, 64
     device = "cuda"
     dtype = torch.float16
@@ -69,14 +134,16 @@ def run_case(mod, artifact_dir: Path, causal: bool):
     max_abs_err = float((out - ref).abs().max().item())
     denom = torch.maximum(ref.abs(), torch.full_like(ref, 1e-6))
     max_rel_err = float(((out - ref).abs() / denom).max().item())
-    result = {
-        "causal": causal,
-        "shape": [batch, heads, seqlen, d],
-        "dtype": str(dtype),
-        "artifact_dir": str(case_dir),
-        "max_abs_err": max_abs_err,
-        "max_rel_err": max_rel_err,
-    }
+    result = build_validation_result(
+        case_dir,
+        causal,
+        str(dtype),
+        [batch, heads, seqlen, d],
+        max_abs_err,
+        max_rel_err,
+        abs_tol,
+        rel_tol,
+    )
     (case_dir / "validation.json").write_text(json.dumps(result, indent=2))
     return result
 
@@ -140,6 +207,18 @@ def main():
         default=0,
         help="Optional fixed affine vector width override for the public CPU backend path",
     )
+    parser.add_argument(
+        "--abs-tol",
+        type=float,
+        default=DEFAULT_ABS_TOL,
+        help="Absolute error threshold for accepted forward cases",
+    )
+    parser.add_argument(
+        "--rel-tol",
+        type=float,
+        default=DEFAULT_REL_TOL,
+        help="Relative error threshold for accepted forward cases",
+    )
     args = parser.parse_args()
 
     if not torch.cuda.is_available():
@@ -160,19 +239,24 @@ def main():
         "TRITON_CPU_RISCV_VECTORIZE_WIDTH",
         str(args.riscv_vectorize_width) if args.riscv_vectorize_width > 0 else "",
     )
-    if args.guest_trace:
-        os.environ["TRITON_QEMU_GUEST_TRACE"] = "1"
+    configure_guest_trace_env(args.guest_trace)
 
     flash_attn_root = Path(args.flash_attn_root).resolve()
     artifact_dir = Path(args.artifact_dir).resolve()
     artifact_dir.mkdir(parents=True, exist_ok=True)
 
     mod = load_flash_attn_module(flash_attn_root)
-    results = [
-        run_case(mod, artifact_dir, causal=False),
-        run_case(mod, artifact_dir, causal=True),
-    ]
-    (artifact_dir / "summary.json").write_text(json.dumps(results, indent=2))
+    results = []
+    for causal in (False, True):
+        case_dir = artifact_dir / ("causal" if causal else "noncausal")
+        try:
+            results.append(run_case(mod, artifact_dir, causal=causal, abs_tol=args.abs_tol, rel_tol=args.rel_tol))
+        except Exception as error:  # noqa: PERF203 - acceptance gate should record the failure before exiting
+            case_dir.mkdir(parents=True, exist_ok=True)
+            results.append(build_case_error_result(case_dir, causal, args.abs_tol, args.rel_tol, error))
+    summary = write_summary(artifact_dir, results, args.abs_tol, args.rel_tol)
+    if not summary["pass"]:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
