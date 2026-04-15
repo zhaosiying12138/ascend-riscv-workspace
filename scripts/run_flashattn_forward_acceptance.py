@@ -62,6 +62,28 @@ def result_passes_thresholds(max_abs_err: float, max_rel_err: float, abs_tol: fl
     return max_abs_err <= abs_tol and max_rel_err <= rel_tol
 
 
+def _json_safe_value(value):
+    if isinstance(value, float):
+        if math.isfinite(value):
+            return value
+        if math.isnan(value):
+            return "NaN"
+        return "Infinity" if value > 0 else "-Infinity"
+    if isinstance(value, dict):
+        return {key: _json_safe_value(nested) for key, nested in value.items()}
+    if isinstance(value, list):
+        return [_json_safe_value(item) for item in value]
+    return value
+
+
+def write_json(path: Path, payload: dict):
+    path.write_text(json.dumps(_json_safe_value(payload), indent=2, allow_nan=False))
+
+
+def write_case_validation(case_dir: Path, result: dict):
+    write_json(case_dir / "validation.json", result)
+
+
 def build_validation_result(
     artifact_dir: Path,
     causal: bool,
@@ -90,6 +112,8 @@ def build_case_error_result(artifact_dir: Path, causal: bool, abs_tol: float, re
     return {
         "causal": causal,
         "artifact_dir": str(artifact_dir),
+        "max_abs_err": None,
+        "max_rel_err": None,
         "abs_threshold": abs_tol,
         "rel_threshold": rel_tol,
         "pass": False,
@@ -100,15 +124,17 @@ def build_case_error_result(artifact_dir: Path, causal: bool, abs_tol: float, re
 
 def write_summary(artifact_dir: Path, results: list[dict], abs_tol: float, rel_tol: float):
     completed_cases = sum(1 for result in results if result.get("completed"))
+    completed = completed_cases == EXPECTED_ACCEPTANCE_CASES
     summary = {
         "abs_threshold": abs_tol,
         "rel_threshold": rel_tol,
         "expected_cases": EXPECTED_ACCEPTANCE_CASES,
         "completed_cases": completed_cases,
-        "pass": completed_cases == EXPECTED_ACCEPTANCE_CASES and all(result.get("pass", False) for result in results),
+        "completed": completed,
+        "pass": completed and all(result.get("pass", False) for result in results),
         "results": results,
     }
-    (artifact_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+    write_json(artifact_dir / "summary.json", summary)
     return summary
 
 
@@ -144,7 +170,7 @@ def run_case(mod, artifact_dir: Path, causal: bool, abs_tol: float, rel_tol: flo
         abs_tol,
         rel_tol,
     )
-    (case_dir / "validation.json").write_text(json.dumps(result, indent=2))
+    write_case_validation(case_dir, result)
     return result
 
 
@@ -253,7 +279,9 @@ def main():
             results.append(run_case(mod, artifact_dir, causal=causal, abs_tol=args.abs_tol, rel_tol=args.rel_tol))
         except Exception as error:  # noqa: PERF203 - acceptance gate should record the failure before exiting
             case_dir.mkdir(parents=True, exist_ok=True)
-            results.append(build_case_error_result(case_dir, causal, args.abs_tol, args.rel_tol, error))
+            result = build_case_error_result(case_dir, causal, args.abs_tol, args.rel_tol, error)
+            write_case_validation(case_dir, result)
+            results.append(result)
     summary = write_summary(artifact_dir, results, args.abs_tol, args.rel_tol)
     if not summary["pass"]:
         raise SystemExit(1)
