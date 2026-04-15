@@ -12,7 +12,26 @@ LOAD_STORE_RE = re.compile(r"\b(?:vle\d+\.v|vse\d+\.v|vl\d+r\.v|vs\d+r\.v)\b")
 ARITH_RE = re.compile(
     r"\b(?:vfadd|vfsub|vfmul|vfdiv|vfmax|vfmin|vfmacc|vfnmacc|vfwmacc|vfwadd|vfwsub)\.[a-z0-9]+\b"
 )
-REDUCTION_RE = re.compile(r"\b(?:vfred\w+|vfwred\w+|vslidedown\.vi|vslideup\.vi)\b")
+EXPLICIT_REDUCTION_RE = re.compile(r"\b(?:vfred\w+|vfwred\w+)\b")
+SLIDE_REDUCTION_RE = re.compile(r"\b(?:vslidedown\.vi|vslideup\.vi)\b")
+REDUCTION_SUPPORT_RE = re.compile(
+    r"\b(?:"
+    r"vfadd|vfsub|vfmax|vfmin|vfmul|"
+    r"vmf(?:le|ge|lt|gt|eq|ne)\.vv|"
+    r"vmerge\.vvm|vmerge\.vim"
+    r")\b"
+)
+SCALAR_HELPER_RE = re.compile(
+    r"\b(?:"
+    r"call\s+(?:expf|__extendhfsf2|__truncsfhf2)|"
+    r"vfslide1down\.vf|"
+    r"f(?:add|sub|mul|div)\.s|"
+    r"vfmv\.f\.s|vfmv\.s\.f|vfmv\.v\.f"
+    r")\b"
+)
+SLIDE_CLUSTER_GAP = 6
+SLIDE_CLUSTER_MIN_MATCHES = 3
+REDUCTION_CONTEXT_RADIUS = 48
 
 
 def resolve_artifact_dir(path_str: str) -> Path:
@@ -52,12 +71,67 @@ def find_symbol_bounds(lines: list[str], symbol: str) -> tuple[int, int]:
     return start, end
 
 
-def collect_matches(lines: list[str], pattern: re.Pattern[str]) -> list[dict]:
+def collect_matches(lines: list[str], pattern: re.Pattern[str], start_line: int = 1) -> list[dict]:
     matches = []
-    for idx, line in enumerate(lines, 1):
+    for idx, line in enumerate(lines, start_line):
         if pattern.search(line):
             matches.append({"line": idx, "text": line.strip()})
     return matches
+
+
+def line_window(lines: list[str], center_start: int, center_end: int, radius: int) -> tuple[int, int, list[str]]:
+    start = max(0, center_start - radius)
+    end = min(len(lines), center_end + radius + 1)
+    return start, end, lines[start:end]
+
+
+def cluster_slide_matches(slide_matches: list[dict]) -> list[list[dict]]:
+    if not slide_matches:
+        return []
+    clusters = [[slide_matches[0]]]
+    for match in slide_matches[1:]:
+        if match["line"] - clusters[-1][-1]["line"] <= SLIDE_CLUSTER_GAP:
+            clusters[-1].append(match)
+        else:
+            clusters.append([match])
+    return [cluster for cluster in clusters if len(cluster) >= SLIDE_CLUSTER_MIN_MATCHES]
+
+
+def classify_reduction_matches(lines: list[str]) -> tuple[list[dict], list[dict]]:
+    explicit = collect_matches(lines, EXPLICIT_REDUCTION_RE)
+    accepted = [{"kind": "explicit", **match} for match in explicit]
+    rejected = []
+
+    slide_matches = collect_matches(lines, SLIDE_REDUCTION_RE)
+    for cluster in cluster_slide_matches(slide_matches):
+        cluster_start = cluster[0]["line"] - 1
+        cluster_end = cluster[-1]["line"] - 1
+        window_start, window_end, window_lines = line_window(
+            lines, cluster_start, cluster_end, REDUCTION_CONTEXT_RADIUS
+        )
+        support_hits = collect_matches(window_lines, REDUCTION_SUPPORT_RE, window_start + 1)
+        helper_hits = collect_matches(window_lines, SCALAR_HELPER_RE, window_start + 1)
+        candidate = {
+            "kind": "slide-cluster",
+            "line": cluster[0]["line"],
+            "cluster_end_line": cluster[-1]["line"],
+            "slide_matches": cluster,
+            "support_matches": support_hits[:8],
+            "helper_matches": helper_hits[:8],
+            "context_start_line": window_start + 1,
+            "context_end_line": window_end,
+        }
+        if not support_hits:
+            candidate["reason"] = "missing vector max/add-style support ops near slide cluster"
+            rejected.append(candidate)
+            continue
+        if helper_hits:
+            candidate["reason"] = "slide cluster is adjacent to scalar helper marshaling or scalar FP fallback"
+            rejected.append(candidate)
+            continue
+        accepted.append(candidate)
+
+    return accepted, rejected
 
 
 def main() -> None:
@@ -97,7 +171,7 @@ def main() -> None:
     setup_matches = collect_matches(symbol_lines, SETUP_RE)
     load_store_matches = collect_matches(symbol_lines, LOAD_STORE_RE)
     arithmetic_matches = collect_matches(symbol_lines, ARITH_RE)
-    reduction_matches = collect_matches(symbol_lines, REDUCTION_RE)
+    reduction_matches, reduction_rejections = classify_reduction_matches(symbol_lines)
 
     verdict = {
         "has_vector_target_feature": "+v" in target_features.split(","),
@@ -118,10 +192,12 @@ def main() -> None:
         "load_store_matches": load_store_matches[:16],
         "arithmetic_matches": arithmetic_matches[:16],
         "reduction_matches": reduction_matches[:16],
+        "reduction_rejections": reduction_rejections[:16],
         "setup_match_count": len(setup_matches),
         "load_store_match_count": len(load_store_matches),
         "arithmetic_match_count": len(arithmetic_matches),
         "reduction_match_count": len(reduction_matches),
+        "reduction_rejection_count": len(reduction_rejections),
         "verdict": verdict,
     }
 

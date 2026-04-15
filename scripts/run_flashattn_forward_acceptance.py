@@ -134,6 +134,12 @@ def main():
         default="",
         help="Optional RISC-V target feature override for the public CPU backend path",
     )
+    parser.add_argument(
+        "--riscv-vectorize-width",
+        type=int,
+        default=0,
+        help="Optional fixed affine vector width override for the public CPU backend path",
+    )
     args = parser.parse_args()
 
     if not torch.cuda.is_available():
@@ -150,6 +156,10 @@ def main():
     set_partition_env("TRITON_QEMU_CPU", args.qemu_cpu)
     set_partition_env("TRITON_QEMU_SYSROOT", args.qemu_sysroot)
     set_partition_env("TRITON_CPU_TARGET_FEATURES", args.target_features)
+    set_partition_env(
+        "TRITON_CPU_RISCV_VECTORIZE_WIDTH",
+        str(args.riscv_vectorize_width) if args.riscv_vectorize_width > 0 else "",
+    )
     if args.guest_trace:
         os.environ["TRITON_QEMU_GUEST_TRACE"] = "1"
 
