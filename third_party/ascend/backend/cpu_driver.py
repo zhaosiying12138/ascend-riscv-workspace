@@ -108,6 +108,48 @@ def _riscv_guest_has_zfh(packed_metadata):
     return "_zfh" in f"_{_get_riscv_clang_march(packed_metadata)}"
 
 
+def _guest_memref_dense_row_major_strides(sizes):
+    running_stride = 1
+    strides = [0] * len(sizes)
+    for axis in range(len(sizes) - 1, -1, -1):
+        strides[axis] = running_stride
+        running_stride *= int(sizes[axis])
+    return strides
+
+
+def _guest_memref_required_bytes_from_data_ptr(sizes, strides, elem_size):
+    if elem_size <= 0:
+        return None
+    if len(sizes) != len(strides):
+        raise ValueError("sizes/strides length mismatch")
+    if any(int(size) < 0 for size in sizes):
+        return None
+    if any(int(size) == 0 for size in sizes):
+        return 0
+    if any(int(stride) <= 0 for stride in strides):
+        return None
+    last_element_index = 0
+    for size, stride in zip(sizes, strides):
+        last_element_index += (int(size) - 1) * int(stride)
+    return last_element_index * int(elem_size) + int(elem_size)
+
+
+def _guest_memref_copy_repair_strides(dst_sizes, dst_strides, elem_size, *, alloc_size=None, alloc_offset=0):
+    dense = _guest_memref_dense_row_major_strides(dst_sizes)
+    if any(int(stride) <= 0 for stride in dst_strides):
+        return dense
+    required_bytes = _guest_memref_required_bytes_from_data_ptr(dst_sizes, dst_strides, elem_size)
+    if required_bytes is None:
+        return dense
+    if alloc_size is None:
+        return None
+    if int(alloc_offset) < 0 or int(alloc_size) < 0:
+        return dense
+    if int(alloc_offset) + required_bytes > int(alloc_size):
+        return dense
+    return None
+
+
 def _get_clang_riscv_args(packed_metadata):
     march = _get_riscv_clang_march(packed_metadata)
     args = [
@@ -515,10 +557,12 @@ def _generate_riscv_explicit_hivm_guest_src(signature_items, kernel_name: str, p
     trace_before_call = ""
     trace_after_call = ""
     trace_malloc_block = ""
+    trace_malloc_result_block = ""
     memref_trace_block = ""
     memref_trace_ptr_block = ""
     memref_trace_first_copy_block = ""
     memref_trace_repair_block = ""
+    memref_trace_span_block = ""
     if guest_trace_enabled:
         trace_helpers = """static ulong trace_cstr_len(const char *text) {
   ulong len = 0;
@@ -584,7 +628,12 @@ static void trace_s64(s64 value) {
   trace_u64((ulong)active_tensor_count);
   trace_literal("\\n");
 """
-        trace_after_tls_setup = """  trace_literal("TRACE fake-tp=");
+        trace_after_tls_setup = """  trace_literal("TRACE fake-tls-base=");
+  trace_u64((ulong)tlsBuf);
+  trace_literal(" size=");
+  trace_u64((ulong)262144);
+  trace_literal("\\n");
+  trace_literal("TRACE fake-tp=");
   trace_u64(fakeTp);
   trace_literal("\\n");
 """
@@ -593,6 +642,12 @@ static void trace_s64(s64 value) {
         trace_after_call = """  trace_literal("TRACE after-kernel\\n");
 """
         trace_malloc_block = """  trace_literal("TRACE malloc size=");
+  trace_u64(size);
+  trace_literal("\\n");
+"""
+        trace_malloc_result_block = """  trace_literal("TRACE malloc ptr=");
+  trace_u64((ulong)buf);
+  trace_literal(" size=");
   trace_u64(size);
   trace_literal("\\n");
 """
@@ -653,6 +708,18 @@ static void trace_s64(s64 value) {
       trace_literal("/");
       trace_s64(effectiveDstStrides[axis]);
     }
+    trace_literal("\\n");
+  }
+"""
+        memref_trace_span_block = """  if (haveDstAllocation) {
+    trace_literal("TRACE memrefCopy dst-span allocBase=");
+    trace_u64((ulong)dstAllocBase);
+    trace_literal(" allocSize=");
+    trace_u64(dstAllocSize);
+    trace_literal(" allocOffset=");
+    trace_u64(dstAllocOffset);
+    trace_literal(" required=");
+    trace_u64(requiredDstBytes);
     trace_literal("\\n");
   }
 """
@@ -758,6 +825,11 @@ struct arg_meta {{
   u64 value_bits;
 }};
 
+struct allocation_record {{
+  char *base;
+  ulong size;
+}};
+
 static s64 syscall6(s64 n, s64 a0, s64 a1, s64 a2, s64 a3, s64 a4, s64 a5) {{
   register s64 x10 asm("a0") = a0;
   register s64 x11 asm("a1") = a1;
@@ -829,22 +901,77 @@ static unsigned int parse_u32(const char *text) {{
   return value;
 }}
 
+static struct allocation_record allocation_records[512];
+static ulong allocation_record_count = 0;
+
+static void register_allocation(void *base, ulong size) {{
+  if (base == (void *)0 || size == 0)
+    return;
+  if (allocation_record_count >= (sizeof(allocation_records) / sizeof(allocation_records[0])))
+    return;
+  allocation_records[allocation_record_count].base = (char *)base;
+  allocation_records[allocation_record_count].size = size;
+  allocation_record_count++;
+}}
+
+static int lookup_allocation(void *ptr, char **baseOut, ulong *sizeOut, ulong *offsetOut) {{
+  ulong addr = (ulong)ptr;
+  for (ulong index = allocation_record_count; index != 0; --index) {{
+    char *base = allocation_records[index - 1].base;
+    ulong size = allocation_records[index - 1].size;
+    ulong baseAddr = (ulong)base;
+    if (addr >= baseAddr && addr < baseAddr + size) {{
+      *baseOut = base;
+      *sizeOut = size;
+      *offsetOut = addr - baseAddr;
+      return 1;
+    }}
+  }}
+  return 0;
+}}
+
+static int compute_required_span_bytes(s64 rank, const s64 *sizes, const s64 *strides,
+                                       s64 elemSize, ulong *requiredBytesOut) {{
+  if (elemSize <= 0)
+    return 0;
+  if (rank == 0) {{
+    *requiredBytesOut = (ulong)elemSize;
+    return 1;
+  }}
+  ulong lastElementIndex = 0;
+  for (s64 axis = 0; axis < rank; ++axis) {{
+    if (sizes[axis] <= 0) {{
+      *requiredBytesOut = 0;
+      return 1;
+    }}
+    if (strides[axis] <= 0)
+      return 0;
+    lastElementIndex += (ulong)(sizes[axis] - 1) * (ulong)strides[axis];
+  }}
+  *requiredBytesOut = lastElementIndex * (ulong)elemSize + (ulong)elemSize;
+  return 1;
+}}
+
 static void *alloc_rw_buffer(ulong size) {{
   if (size == 0)
     return (void *)0;
-  return sys_mmap((void *)0, size, 0x1 | 0x2, 0x02 | 0x20, -1, 0);
+  void *buf = sys_mmap((void *)0, size, 0x1 | 0x2, 0x02 | 0x20, -1, 0);
+  register_allocation(buf, size);
+  return buf;
 }}
 
 static void install_fake_tls(void) {{
-  void *tlsBuf = alloc_rw_buffer(65536);
-  ulong fakeTp = (ulong)tlsBuf + 32768;
+  void *tlsBuf = alloc_rw_buffer(262144);
+  ulong fakeTp = (ulong)tlsBuf + 131072;
   asm volatile("mv tp, %0" : : "r"(fakeTp) : "memory");
 {trace_after_tls_setup}
 }}
 
 void *malloc(ulong size) {{
 {trace_malloc_block}
-  return alloc_rw_buffer(size);
+  void *buf = alloc_rw_buffer(size);
+{trace_malloc_result_block}
+  return buf;
 }}
 
 void free(void *ptr) {{
@@ -899,10 +1026,12 @@ void memrefCopy(s64 elemSize, struct unranked_memref_char *srcArg,
 
   s64 repairedDstStrides[rank];
   s64 *effectiveDstStrides = dstStrides;
-  s64 totalDstElements = 1;
+  char *dstAllocBase = (char *)0;
+  ulong dstAllocSize = 0;
+  ulong dstAllocOffset = 0;
+  int haveDstAllocation = lookup_allocation(dstPtr, &dstAllocBase, &dstAllocSize, &dstAllocOffset);
+  ulong requiredDstBytes = 0;
   int repairDstStrides = 0;
-  for (s64 axis = 0; axis < rank; ++axis)
-    totalDstElements *= dstSizes[axis];
   s64 runningStride = 1;
   for (s64 axis = rank - 1;; --axis) {{
     repairedDstStrides[axis] = runningStride;
@@ -911,19 +1040,19 @@ void memrefCopy(s64 elemSize, struct unranked_memref_char *srcArg,
       break;
   }}
   for (s64 axis = 0; axis < rank; ++axis) {{
-    if (dstStrides[axis] <= 0 ||
-        (dst->offset == 0 && totalDstElements > 0 && dstStrides[axis] > totalDstElements) ||
-        (dst->offset == 0 && axis + 1 < rank && repairedDstStrides[axis] > 0 &&
-         dstStrides[axis] >= repairedDstStrides[axis] * 2)) {{
+    if (dstStrides[axis] <= 0) {{
       repairDstStrides = 1;
       break;
     }}
   }}
-  if (!repairDstStrides && dst->offset == 0 && dstStrides[rank - 1] != 1)
+  if (!repairDstStrides && !compute_required_span_bytes(rank, dstSizes, dstStrides, elemSize, &requiredDstBytes))
+    repairDstStrides = 1;
+  if (!repairDstStrides && haveDstAllocation && dstAllocOffset + requiredDstBytes > dstAllocSize)
     repairDstStrides = 1;
   if (repairDstStrides) {{
     effectiveDstStrides = repairedDstStrides;
   }}
+{memref_trace_span_block}
 {memref_trace_repair_block}
 
   s64 indices[rank];

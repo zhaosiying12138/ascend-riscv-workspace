@@ -269,6 +269,43 @@ def test_mlir_path_prefers_pinned_workspace_build(monkeypatch, tmp_path):
     assert ascend_utils._get_mlir_path("bin", "mlir-opt") == str(mlir_tool)
 
 
+def test_guest_memref_copy_repair_fixes_corrupt_public_descriptor():
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    assert ascend_cpu_driver._guest_memref_copy_repair_strides(
+        [128, 64],
+        [0, 140331743957360],
+        2,
+        alloc_size=16384,
+        alloc_offset=0,
+    ) == [64, 1]
+
+
+def test_guest_memref_copy_repair_preserves_valid_strided_destination():
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    assert ascend_cpu_driver._guest_memref_required_bytes_from_data_ptr([128, 64], [128, 1], 2) == 32640
+    assert ascend_cpu_driver._guest_memref_copy_repair_strides(
+        [128, 64],
+        [128, 1],
+        2,
+        alloc_size=32832,
+        alloc_offset=0,
+    ) is None
+
+
+def test_guest_memref_copy_repair_fixes_overflowing_positive_stride():
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    assert ascend_cpu_driver._guest_memref_copy_repair_strides(
+        [128, 64],
+        [128, 1],
+        2,
+        alloc_size=16448,
+        alloc_offset=0,
+    ) == [64, 1]
+
+
 def test_llvm_path_falls_back_to_standalone_install(monkeypatch, tmp_path):
     from triton.backends.ascend import utils as ascend_utils
 
