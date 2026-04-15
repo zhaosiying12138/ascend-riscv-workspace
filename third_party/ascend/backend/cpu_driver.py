@@ -21,6 +21,7 @@
 from triton.runtime.cache import get_cache_manager, get_dump_manager
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import tempfile
 import os
@@ -229,6 +230,530 @@ def _apply_partition_linkages(partition_args_by_id, linkages, completed_partitio
             consumer_tensor.copy_(producer_tensor)
 
 
+def _generate_riscv_explicit_hivm_guest_src(signature_items, kernel_name: str, packed_metadata) -> str:
+    def _c_scalar_type(ty: str) -> str:
+        return {
+            "i1": "int",
+            "i8": "signed char",
+            "i16": "short",
+            "i32": "int",
+            "i64": "long long",
+            "u32": "unsigned int",
+            "u64": "unsigned long long",
+            "fp16": "unsigned short",
+            "bf16": "unsigned short",
+            "fp32": "float",
+            "f32": "float",
+            "fp64": "double",
+        }[ty]
+
+    def _pointer_element_bytes(ty: str) -> int:
+        return {
+            "i8": 1,
+            "fp16": 2,
+            "bf16": 2,
+            "fp32": 4,
+            "f32": 4,
+            "fp64": 8,
+        }[ty[1:]]
+
+    guest_trace_enabled = os.getenv("TRITON_QEMU_GUEST_TRACE", "").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+    )
+    explicit_abi_args = packed_metadata.get("qemu_explicit_abi_args", [])
+    if not explicit_abi_args:
+        raise RuntimeError("Missing explicit HIVM ABI metadata for RISCV guest launcher")
+
+    pointer_arg_ordinals = {}
+    total_pointer_args = 0
+    for arg_index, (_, ty) in enumerate(signature_items):
+        if ty.startswith("*"):
+            pointer_arg_ordinals[arg_index] = total_pointer_args
+            total_pointer_args += 1
+
+    extern_args: List[str] = []
+    setup_lines: List[str] = []
+    call_args: List[str] = []
+    save_lines: List[str] = []
+    pointer_specs = {}
+    scalar_vars = {}
+    hidden_memref_index = 0
+    launch_arg_names = [
+        "grid_x",
+        "grid_y",
+        "grid_z",
+        "program_id_x",
+        "program_id_y",
+        "program_id_z",
+    ]
+    launch_arg_index = 0
+
+    def _ensure_pointer_spec(arg_index: int):
+        if arg_index in pointer_specs:
+            return pointer_specs[arg_index]
+        _, ty = signature_items[arg_index]
+        if not ty.startswith("*"):
+            raise RuntimeError(
+                f"Explicit HIVM launcher expected pointer signature item for arg {arg_index}, got {ty}"
+            )
+        ordinal = pointer_arg_ordinals[arg_index]
+        argv_index = 5 + ordinal
+        var_name = f"arg{arg_index}"
+        elem_bytes = _pointer_element_bytes(ty)
+        setup_lines.append(
+            f"  void *{var_name} = load_arg_buffer(argv[{argv_index}], metas[{arg_index}].size_bytes);"
+        )
+        setup_lines.append(
+            f"  if (metas[{arg_index}].size_bytes % {elem_bytes} != 0) sys_exit(8);"
+        )
+        setup_lines.append(
+            f"  s64 {var_name}_elements = (s64)(metas[{arg_index}].size_bytes / {elem_bytes});"
+        )
+        setup_lines.append(
+            f"  if (metas[{arg_index}].size_bytes != 0) active_tensor_count++;"
+        )
+        save_lines.append(
+            f"  save_arg_buffer(argv[{argv_index}], {var_name}, metas[{arg_index}].size_bytes);"
+        )
+        pointer_specs[arg_index] = {
+            "arg_index": arg_index,
+            "var_name": var_name,
+        }
+        return pointer_specs[arg_index]
+
+    def _ensure_scalar_var(arg_index: int, ty: str) -> str:
+        existing = scalar_vars.get(arg_index)
+        if existing is not None:
+            return existing
+        c_type = _c_scalar_type(ty)
+        var_name = f"arg{arg_index}"
+        if ty in ("fp32", "f32"):
+            setup_lines.append(
+                f"  union {{ unsigned int u; float f; }} {var_name}_bits; {var_name}_bits.u = (unsigned int)metas[{arg_index}].value_bits; float {var_name} = {var_name}_bits.f;"
+            )
+        elif ty == "fp64":
+            setup_lines.append(
+                f"  union {{ unsigned long long u; double f; }} {var_name}_bits; {var_name}_bits.u = metas[{arg_index}].value_bits; double {var_name} = {var_name}_bits.f;"
+            )
+        elif ty in ("fp16", "bf16"):
+            setup_lines.append(
+                f"  unsigned short {var_name} = (unsigned short)metas[{arg_index}].value_bits;"
+            )
+        else:
+            setup_lines.append(
+                f"  {c_type} {var_name} = ({c_type})metas[{arg_index}].value_bits;"
+            )
+        scalar_vars[arg_index] = var_name
+        return var_name
+
+    for slot in explicit_abi_args:
+        kind = slot["kind"]
+        if kind == "special":
+            extern_args.append(f"{_c_scalar_type(slot['type'])} ffts_base_address")
+            call_args.append("0")
+            continue
+        if kind == "hidden_memref":
+            tag = slot.get("tag", f"hidden{hidden_memref_index}")
+            hidden_memref_index += 1
+            extern_args.extend(
+                [
+                    f"void *{tag}_base",
+                    f"void *{tag}_data",
+                    f"s64 {tag}_offset",
+                    f"s64 {tag}_size",
+                    f"s64 {tag}_stride",
+                ]
+            )
+            call_args.extend(["(void *)0", "(void *)0", "0", "0", "1"])
+            continue
+        if kind == "visible_memref":
+            arg_index = int(slot["arg_index"])
+            spec = _ensure_pointer_spec(arg_index)
+            extern_args.extend(
+                [
+                    f"void *{spec['var_name']}_base",
+                    f"void *{spec['var_name']}_data",
+                    f"s64 {spec['var_name']}_offset",
+                    f"s64 {spec['var_name']}_size",
+                    f"s64 {spec['var_name']}_stride",
+                ]
+            )
+            call_args.extend(
+                [
+                    spec["var_name"],
+                    spec["var_name"],
+                    "0",
+                    f"{spec['var_name']}_elements",
+                    "1",
+                ]
+            )
+            continue
+        if kind == "user_scalar":
+            arg_index = int(slot["arg_index"])
+            _, ty = signature_items[arg_index]
+            var_name = _ensure_scalar_var(arg_index, ty)
+            extern_args.append(f"{_c_scalar_type(ty)} {var_name}")
+            call_args.append(var_name)
+            continue
+        if kind == "launch":
+            if launch_arg_index >= len(launch_arg_names):
+                raise RuntimeError("Explicit HIVM launcher saw more than 6 launch arguments")
+            launch_name = launch_arg_names[launch_arg_index]
+            launch_arg_index += 1
+            extern_args.append(f"unsigned int {launch_name}")
+            call_args.append(launch_name)
+            continue
+        raise RuntimeError(f"Unknown explicit HIVM ABI slot kind: {kind}")
+
+    if launch_arg_index not in (3, 6):
+        raise RuntimeError(
+            f"Explicit HIVM launcher saw an unsupported launch argument count: {launch_arg_index}"
+        )
+
+    if launch_arg_index == 3:
+        kernel_call = f"  {kernel_name}({', '.join(call_args)});"
+    else:
+        kernel_call = f"""  for (unsigned int program_id_z = 0; program_id_z < grid_z; ++program_id_z) {{
+    for (unsigned int program_id_y = 0; program_id_y < grid_y; ++program_id_y) {{
+      for (unsigned int program_id_x = 0; program_id_x < grid_x; ++program_id_x) {{
+        {kernel_name}({", ".join(call_args)});
+      }}
+    }}
+  }}"""
+
+    trace_helpers = ""
+    trace_after_argc = ""
+    trace_after_open = ""
+    trace_after_read = ""
+    trace_after_grid = ""
+    trace_after_tensor_setup = ""
+    trace_before_call = ""
+    trace_after_call = ""
+    trace_malloc_block = ""
+    memref_trace_block = ""
+    if guest_trace_enabled:
+        trace_helpers = """static ulong trace_cstr_len(const char *text) {
+  ulong len = 0;
+  while (text[len] != 0)
+    len++;
+  return len;
+}
+
+static void trace_literal(const char *text) {
+  sys_write(2, text, trace_cstr_len(text));
+}
+
+static void trace_u64(ulong value) {
+  char buf[32];
+  int len = 0;
+  if (value == 0) {
+    buf[len++] = '0';
+  } else {
+    while (value != 0) {
+      buf[len++] = (char)('0' + (value % 10));
+      value /= 10;
+    }
+    for (int left = 0, right = len - 1; left < right; ++left, --right) {
+      char tmp = buf[left];
+      buf[left] = buf[right];
+      buf[right] = tmp;
+    }
+  }
+  sys_write(2, buf, (ulong)len);
+}
+
+static void trace_s64(s64 value) {
+  if (value < 0) {
+    char minus = '-';
+    sys_write(2, &minus, 1);
+    trace_u64((ulong)(-value));
+    return;
+  }
+  trace_u64((ulong)value);
+}
+"""
+        trace_after_argc = """  trace_literal("TRACE argc=");
+  trace_u64(argc);
+  trace_literal("\\n");
+"""
+        trace_after_open = """  trace_literal("TRACE meta-fd=");
+  trace_s64(fd);
+  trace_literal("\\n");
+"""
+        trace_after_read = """  trace_literal("TRACE meta-read=");
+  trace_s64(meta_read);
+  trace_literal("\\n");
+"""
+        trace_after_grid = """  trace_literal("TRACE grid=");
+  trace_u64((ulong)grid_x);
+  trace_literal(",");
+  trace_u64((ulong)grid_y);
+  trace_literal(",");
+  trace_u64((ulong)grid_z);
+  trace_literal("\\n");
+"""
+        trace_after_tensor_setup = """  trace_literal("TRACE active-tensors=");
+  trace_u64((ulong)active_tensor_count);
+  trace_literal("\\n");
+"""
+        trace_before_call = """  trace_literal("TRACE before-kernel\\n");
+"""
+        trace_after_call = """  trace_literal("TRACE after-kernel\\n");
+"""
+        trace_malloc_block = """  trace_literal("TRACE malloc size=");
+  trace_u64(size);
+  trace_literal("\\n");
+"""
+        memref_trace_block = """  trace_literal("TRACE memrefCopy rank=");
+  trace_s64(rank);
+  trace_literal(" elem=");
+  trace_s64(elemSize);
+  trace_literal(" srcData=");
+  trace_u64((ulong)src->data);
+  trace_literal(" dstData=");
+  trace_u64((ulong)dst->data);
+  trace_literal(" srcOff=");
+  trace_s64(src->offset);
+  trace_literal(" dstOff=");
+  trace_s64(dst->offset);
+  trace_literal("\\n");
+"""
+
+    return f"""typedef unsigned long ulong;
+typedef unsigned long long u64;
+typedef long s64;
+
+struct arg_meta {{
+  u64 size_bytes;
+  u64 value_bits;
+}};
+
+static s64 syscall6(s64 n, s64 a0, s64 a1, s64 a2, s64 a3, s64 a4, s64 a5) {{
+  register s64 x10 asm("a0") = a0;
+  register s64 x11 asm("a1") = a1;
+  register s64 x12 asm("a2") = a2;
+  register s64 x13 asm("a3") = a3;
+  register s64 x14 asm("a4") = a4;
+  register s64 x15 asm("a5") = a5;
+  register s64 x17 asm("a7") = n;
+  asm volatile("ecall" : "+r"(x10) : "r"(x11), "r"(x12), "r"(x13), "r"(x14), "r"(x15), "r"(x17) : "memory");
+  return x10;
+}}
+
+static s64 sys_openat(s64 dirfd, const char *path, s64 flags, s64 mode) {{
+  return syscall6(56, dirfd, (s64)path, flags, mode, 0, 0);
+}}
+
+static s64 sys_close(s64 fd) {{
+  return syscall6(57, fd, 0, 0, 0, 0, 0);
+}}
+
+static s64 sys_read(s64 fd, void *buf, ulong count) {{
+  return syscall6(63, fd, (s64)buf, count, 0, 0, 0);
+}}
+
+static s64 sys_write(s64 fd, const void *buf, ulong count) {{
+  return syscall6(64, fd, (s64)buf, count, 0, 0, 0);
+}}
+{trace_helpers}
+
+static void *sys_mmap(void *addr, ulong len, s64 prot, s64 flags, s64 fd, s64 off) {{
+  return (void *)syscall6(222, (s64)addr, len, prot, flags, fd, off);
+}}
+
+static void sys_exit(s64 code) {{
+  syscall6(93, code, 0, 0, 0, 0, 0);
+  __builtin_unreachable();
+}}
+
+static s64 read_full(s64 fd, void *buf, ulong count) {{
+  ulong done = 0;
+  while (done < count) {{
+    s64 ret = sys_read(fd, (char *)buf + done, count - done);
+    if (ret <= 0)
+      return ret;
+    done += (ulong)ret;
+  }}
+  return (s64)done;
+}}
+
+static s64 write_full(s64 fd, const void *buf, ulong count) {{
+  ulong done = 0;
+  while (done < count) {{
+    s64 ret = sys_write(fd, (const char *)buf + done, count - done);
+    if (ret <= 0)
+      return ret;
+    done += (ulong)ret;
+  }}
+  return (s64)done;
+}}
+
+static unsigned int parse_u32(const char *text) {{
+  unsigned int value = 0;
+  for (const char *p = text; *p; ++p) {{
+    if (*p < '0' || *p > '9')
+      sys_exit(10);
+    value = value * 10u + (unsigned int)(*p - '0');
+  }}
+  return value;
+}}
+
+static void *alloc_rw_buffer(ulong size) {{
+  if (size == 0)
+    return (void *)0;
+  return sys_mmap((void *)0, size, 0x1 | 0x2, 0x02 | 0x20, -1, 0);
+}}
+
+void *malloc(ulong size) {{
+{trace_malloc_block}
+  return alloc_rw_buffer(size);
+}}
+
+void free(void *ptr) {{
+  (void)ptr;
+}}
+
+void *memcpy(void *dst, const void *src, ulong count) {{
+  char *d = (char *)dst;
+  const char *s = (const char *)src;
+  for (ulong i = 0; i < count; ++i)
+    d[i] = s[i];
+  return dst;
+}}
+
+struct unranked_memref_char {{
+  s64 rank;
+  void *descriptor;
+}};
+
+struct memref_descriptor_header {{
+  char *base_ptr;
+  char *data;
+  s64 offset;
+}};
+
+void memrefCopy(s64 elemSize, struct unranked_memref_char *srcArg,
+                struct unranked_memref_char *dstArg) {{
+  s64 rank = srcArg->rank;
+  struct memref_descriptor_header *src =
+      (struct memref_descriptor_header *)srcArg->descriptor;
+  struct memref_descriptor_header *dst =
+      (struct memref_descriptor_header *)dstArg->descriptor;
+  s64 *srcSizes =
+      (s64 *)((char *)srcArg->descriptor + sizeof(struct memref_descriptor_header));
+  s64 *srcStrides = srcSizes + rank;
+  s64 *dstSizes =
+      (s64 *)((char *)dstArg->descriptor + sizeof(struct memref_descriptor_header));
+  s64 *dstStrides = dstSizes + rank;
+{memref_trace_block}
+
+  for (s64 axis = 0; axis < rank; ++axis)
+    if (srcSizes[axis] == 0)
+      return;
+
+  char *srcPtr = src->data + src->offset * elemSize;
+  char *dstPtr = dst->data + dst->offset * elemSize;
+  if (rank == 0) {{
+    memcpy(dstPtr, srcPtr, (ulong)elemSize);
+    return;
+  }}
+
+  s64 indices[rank];
+  s64 srcStrideBytes[rank];
+  s64 dstStrideBytes[rank];
+  for (s64 axis = 0; axis < rank; ++axis) {{
+    indices[axis] = 0;
+    srcStrideBytes[axis] = srcStrides[axis] * elemSize;
+    dstStrideBytes[axis] = dstStrides[axis] * elemSize;
+  }}
+
+  s64 readIndex = 0;
+  s64 writeIndex = 0;
+  for (;;) {{
+    memcpy(dstPtr + writeIndex, srcPtr + readIndex, (ulong)elemSize);
+    for (s64 axis = rank - 1;; --axis) {{
+      s64 newIndex = ++indices[axis];
+      readIndex += srcStrideBytes[axis];
+      writeIndex += dstStrideBytes[axis];
+      if (srcSizes[axis] != newIndex)
+        break;
+      if (axis == 0)
+        return;
+      indices[axis] = 0;
+      readIndex -= srcSizes[axis] * srcStrideBytes[axis];
+      writeIndex -= dstSizes[axis] * dstStrideBytes[axis];
+    }}
+  }}
+}}
+
+static void *load_arg_buffer(const char *path, ulong size) {{
+  if (size == 0)
+    return (void *)0;
+  void *buf = alloc_rw_buffer(size);
+  s64 fd = sys_openat(-100, path, 0, 0);
+  if (fd < 0)
+    sys_exit(3);
+  if (read_full(fd, buf, size) < 0)
+    sys_exit(4);
+  sys_close(fd);
+  return buf;
+}}
+
+static void save_arg_buffer(const char *path, void *buf, ulong size) {{
+  s64 fd = sys_openat(-100, path, 0x1 | 0x40 | 0x200, 0644);
+  if (fd < 0)
+    sys_exit(5);
+  if (size > 0 && write_full(fd, buf, size) < 0)
+    sys_exit(6);
+  sys_close(fd);
+}}
+
+extern void {kernel_name}({", ".join(extern_args)});
+
+__attribute__((noreturn, used)) void triton_guest_start(ulong *entry_sp) {{
+  ulong argc = entry_sp[0];
+  char **argv = (char **)&entry_sp[1];
+  struct arg_meta metas[{len(signature_items)}];
+  s64 active_tensor_count = 0;
+
+  if (argc < {5 + total_pointer_args})
+    sys_exit(2);
+{trace_after_argc}
+
+  s64 fd = sys_openat(-100, argv[1], 0, 0);
+  if (fd < 0)
+    sys_exit(1);
+{trace_after_open}
+  s64 meta_read = read_full(fd, metas, sizeof(metas));
+  if (meta_read < 0)
+    sys_exit(7);
+{trace_after_read}
+  sys_close(fd);
+
+  unsigned int grid_x = parse_u32(argv[2]);
+  unsigned int grid_y = parse_u32(argv[3]);
+  unsigned int grid_z = parse_u32(argv[4]);
+{trace_after_grid}
+{chr(10).join(setup_lines)}
+{trace_after_tensor_setup}
+{trace_before_call}
+{kernel_call}
+{trace_after_call}
+{chr(10).join(save_lines)}
+  sys_exit(0);
+}}
+
+__attribute__((naked)) void _start(void) {{
+  __asm__ volatile(
+      "mv a0, sp\\n"
+      "tail triton_guest_start\\n");
+}}
+"""
+
+
 def _generate_riscv_guest_src(signature_items, kernel_name: str, packed_metadata) -> str:
     def _c_scalar_type(ty: str) -> str:
         return {
@@ -255,6 +780,11 @@ def _generate_riscv_guest_src(signature_items, kernel_name: str, packed_metadata
             "f32": 4,
             "fp64": 8,
         }[ty[1:]]
+
+    if packed_metadata.get("qemu_explicit_abi_args", []):
+        return _generate_riscv_explicit_hivm_guest_src(
+            signature_items, kernel_name, packed_metadata
+        )
 
     launch_arg_layout = packed_metadata.get("qemu_launch_arg_layout", "")
     total_memref_args = int(packed_metadata.get("qemu_total_memref_args", 0))
@@ -1106,12 +1636,21 @@ def _compile_riscv_guest_elf(asm_src: str, signature_items, packed_metadata):
     kernel_name = packed_metadata["kernel_name"]
     cache = get_cache_manager(packed_metadata["hash"])
     launcher_version = packed_metadata.get("qemu_launcher_version", "legacy")
-    filename = f"{kernel_name}_riscv64_qemu_{launcher_version}.elf"
+    guest_src = _generate_riscv_guest_src(signature_items, kernel_name, packed_metadata)
+    cache_digest = hashlib.sha256()
+    cache_digest.update(launcher_version.encode("utf-8"))
+    cache_digest.update(b"\0")
+    cache_digest.update(guest_src.encode("utf-8"))
+    cache_digest.update(b"\0")
+    cache_digest.update(asm_src.encode("utf-8"))
+    filename = (
+        f"{kernel_name}_riscv64_qemu_{launcher_version}_"
+        f"{cache_digest.hexdigest()[:16]}.elf"
+    )
     cache_path = cache.get_file(filename)
     if cache_path is not None:
         return _ensure_executable_guest_elf(cache_path)
 
-    guest_src = _generate_riscv_guest_src(signature_items, kernel_name, packed_metadata)
     with tempfile.TemporaryDirectory() as tmpdir:
         tmpdir = Path(tmpdir)
         asm_src_path = tmpdir / "kernel.s"
@@ -1147,7 +1686,12 @@ def _compile_riscv_guest_elf(asm_src: str, signature_items, packed_metadata):
 
 def _materialize_prebuilt_elf(elf_bytes: bytes, packed_metadata):
     cache = get_cache_manager(packed_metadata["hash"])
-    filename = f"{packed_metadata['kernel_name']}_prebuilt_riscv64_qemu.elf"
+    launcher_version = packed_metadata.get("qemu_launcher_version", "legacy")
+    elf_digest = hashlib.sha256(elf_bytes).hexdigest()[:16]
+    filename = (
+        f"{packed_metadata['kernel_name']}_prebuilt_riscv64_qemu_"
+        f"{launcher_version}_{elf_digest}.elf"
+    )
     cache_path = cache.get_file(filename)
     if cache_path is not None:
         return _ensure_executable_guest_elf(cache_path)

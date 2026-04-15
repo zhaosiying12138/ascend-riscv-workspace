@@ -158,16 +158,61 @@ def _split_top_level_args(arg_text: str):
     return parts
 
 
+def _parse_mlir_func_args(module_text: str):
+    match = re.search(r"func\.func\s+@\w+\((.*?)\)\s*attributes", module_text, re.S)
+    if match is None:
+        return []
+
+    parsed_args = []
+    for raw_arg in _split_top_level_args(match.group(1)):
+        if ":" not in raw_arg:
+            continue
+        _, raw_rest = raw_arg.split(":", 1)
+        rest = raw_rest.strip()
+        attrs = ""
+        attrs_match = re.search(r"\{([^{}]*)\}", rest)
+        if attrs_match is not None:
+            attrs = attrs_match.group(1)
+            type_text = rest[:attrs_match.start()].strip()
+        else:
+            type_text = rest
+        type_text = re.sub(r"\s+loc\(.*\)$", "", type_text).strip()
+        parsed_args.append({"raw": raw_arg, "type": type_text, "attrs": attrs})
+    return parsed_args
+
+
+def _normalize_pointer_elem_type(elem_type: str) -> str:
+    return {
+        "f16": "fp16",
+        "f32": "fp32",
+        "f64": "fp64",
+    }.get(elem_type, elem_type)
+
+
+def _extract_memref_elem_type(type_text: str):
+    match = re.search(r"memref<\?x([^>,]+)", type_text)
+    if match is None:
+        return None
+    return _normalize_pointer_elem_type(match.group(1))
+
+
+def _extract_hacc_arg_type(attrs: str):
+    match = re.search(r"hacc\.arg_type\s*=\s*#hacc\.arg_type<([^>]+)>", attrs)
+    if match is None:
+        return ""
+    return match.group(1)
+
+
 def _record_riscv_qemu_launcher_abi(ttadapter: str, metadata: dict):
     target_triple = metadata.get("target_triple", DEFAULT_RISCV_TARGET_TRIPLE)
     if not target_triple.startswith("riscv64"):
         return
 
-    match = re.search(r"func\.func\s+@\w+\((.*?)\)\s*attributes", ttadapter, re.S)
-    if match is None:
+    parsed_args = _parse_mlir_func_args(ttadapter)
+    if not parsed_args:
         return
 
-    args = _split_top_level_args(match.group(1))
+    args = [arg["raw"] for arg in parsed_args]
     trailing_launch_args = 0
     if len(args) >= 6 and all(re.search(r":\s*i32(?:\s|\{|$)", arg) for arg in args[-6:]):
         trailing_launch_args = 6
@@ -184,13 +229,6 @@ def _record_riscv_qemu_launcher_abi(ttadapter: str, metadata: dict):
     visible_memref_args = memref_args[hidden_memrefs:]
     remaining_pointer_items = list(pointer_arg_items)
     pointer_arg_order = []
-
-    def _normalize_pointer_elem_type(elem_type: str) -> str:
-        return {
-            "f16": "fp16",
-            "f32": "fp32",
-            "f64": "fp64",
-        }.get(elem_type, elem_type)
 
     for arg in visible_memref_args:
         match = re.search(r"memref<\?x([^>,]+)", arg)
@@ -223,6 +261,106 @@ def _record_riscv_qemu_launcher_abi(ttadapter: str, metadata: dict):
     metadata["qemu_launch_arg_layout"] = (
         "program_num_program_id" if trailing_launch_args == 6 else ""
     )
+
+
+def _record_riscv_explicit_hivm_launcher_abi(ttadapter: str, hivm: str, metadata: dict):
+    target_triple = metadata.get("target_triple", DEFAULT_RISCV_TARGET_TRIPLE)
+    if not target_triple.startswith("riscv64"):
+        return
+
+    hivm_args = _parse_mlir_func_args(hivm)
+    if not hivm_args:
+        return
+
+    signature_items = list(metadata.get("signature", {}).items())
+    pointer_items = [
+        (arg_index, ty)
+        for arg_index, (_, ty) in enumerate(signature_items)
+        if isinstance(ty, str) and ty.startswith("*")
+    ]
+    scalar_items = [
+        (arg_index, ty)
+        for arg_index, (_, ty) in enumerate(signature_items)
+        if not (isinstance(ty, str) and ty.startswith("*"))
+    ]
+    if len(hivm_args) < 3:
+        return
+
+    trailing_grid_args = hivm_args[-3:]
+    if not all(arg["type"] == "i32" for arg in trailing_grid_args):
+        return
+
+    remaining_pointer_items = list(pointer_items)
+    remaining_scalar_indices = [arg_index for arg_index, _ in scalar_items]
+    abi_args = []
+    hidden_memref_count = 0
+    launch_arg_count = len(trailing_grid_args)
+
+    for arg_position, arg in enumerate(hivm_args):
+        arg_type = arg["type"]
+        arg_attrs = arg["attrs"]
+        hacc_arg_type = _extract_hacc_arg_type(arg_attrs)
+
+        if arg_position >= len(hivm_args) - launch_arg_count:
+            abi_args.append({"kind": "launch", "type": arg_type})
+            continue
+
+        if arg_type.startswith("memref<"):
+            if hacc_arg_type in ("sync_block_lock", "workspace"):
+                abi_args.append({"kind": "hidden_memref", "tag": hacc_arg_type})
+                hidden_memref_count += 1
+                continue
+            elem_type = _extract_memref_elem_type(arg_type)
+            if elem_type is None:
+                return
+            match_idx = next(
+                (
+                    item_idx
+                    for item_idx, (_, pointer_ty) in enumerate(remaining_pointer_items)
+                    if _normalize_pointer_elem_type(pointer_ty[1:]) == elem_type
+                ),
+                None,
+            )
+            if match_idx is None:
+                return
+            arg_index, _ = remaining_pointer_items.pop(match_idx)
+            abi_args.append({"kind": "visible_memref", "arg_index": arg_index})
+            continue
+
+        if hacc_arg_type == "ffts_base_address" and arg_type == "i64":
+            abi_args.append({"kind": "special", "tag": hacc_arg_type, "type": arg_type})
+            continue
+
+        if not remaining_scalar_indices:
+            return
+        abi_args.append(
+            {
+                "kind": "user_scalar",
+                "arg_index": remaining_scalar_indices.pop(0),
+                "type": arg_type,
+            }
+        )
+
+    if remaining_scalar_indices or launch_arg_count != 3:
+        return
+
+    metadata["qemu_explicit_abi_args"] = abi_args
+    metadata["qemu_total_memref_args"] = hidden_memref_count + len(
+        [arg for arg in abi_args if arg["kind"] == "visible_memref"]
+    )
+    metadata["qemu_hidden_memref_args"] = hidden_memref_count
+    metadata["qemu_visible_tensor_args"] = len(
+        [arg for arg in abi_args if arg["kind"] == "visible_memref"]
+    )
+    metadata["qemu_pointer_arg_order"] = [
+        arg["arg_index"] for arg in abi_args if arg["kind"] == "visible_memref"
+    ]
+    metadata["qemu_scalar_args"] = len(
+        [arg for arg in abi_args if arg["kind"] == "user_scalar"]
+    )
+    metadata["qemu_trailing_launch_args"] = launch_arg_count
+    metadata["qemu_launch_arg_layout"] = "explicit_hivm_grid_only"
+    metadata["qemu_launcher_version"] = "explicit-hivm-abi-v2"
 
 
 def make_ttir(mod, metadata, opt):
@@ -425,6 +563,43 @@ def linalg_to_llir(linalg: str, metadata, opt):
         return Path(llir_path).read_text()
 
 
+def ttadapter_to_hivm(linalg: str, metadata, opt):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmpdir = Path(tmpdir)
+        ttadapter_path = tmpdir / "kernel.ttadapter.mlir"
+        lower_hfusion_path = tmpdir / "kernel.lower_hfusion.mlir"
+        hivm_path = tmpdir / "kernel.hivm.mlir"
+        bishengir_opt_path = _get_bishengir_opt_path()
+        ttadapter_path.write_text(linalg)
+        _emit_artifact(metadata, opt, "kernel.ttadapter.mlir", linalg)
+        subprocess.check_call(
+            [
+                bishengir_opt_path,
+                str(ttadapter_path),
+                "--lower-hfusion-pipeline=enable-triton-kernel-compile=true",
+                "-o",
+                str(lower_hfusion_path),
+            ]
+        )
+        subprocess.check_call(
+            [
+                bishengir_opt_path,
+                str(lower_hfusion_path),
+                "--convert-to-hivm-pipeline=enable-triton-kernel-compile=true",
+                "-o",
+                str(hivm_path),
+            ]
+        )
+        hivm = hivm_path.read_text()
+        _record_riscv_explicit_hivm_launcher_abi(linalg, hivm, metadata)
+        _emit_artifact(metadata, opt, "kernel.hivm.mlir", hivm)
+        if opt.debug:
+            dump_manager = get_dump_manager(metadata["hash"])
+            dump_manager.put(lower_hfusion_path.read_text(), "kernel.lower_hfusion.mlir", binary=False)
+            dump_manager.put(hivm, "kernel.hivm.mlir", binary=False)
+        return hivm
+
+
 def hivm_to_llvmmlir(hivm: str, metadata, opt):
     with tempfile.TemporaryDirectory() as tmpdir:
         tmpdir = Path(tmpdir)
@@ -475,6 +650,10 @@ def hivm_to_llvmmlir(hivm: str, metadata, opt):
         return llvm_mlir
 
 
+def hivm_to_llir(hivm: str, metadata, opt):
+    return llvmmlir_to_llir(hivm_to_llvmmlir(hivm, metadata, opt), metadata, opt)
+
+
 def llvmmlir_to_llir(llvm_mlir: str, metadata, opt):
     with tempfile.TemporaryDirectory() as tmpdir:
         llvm_mlir_path = Path(tmpdir) / "kernel.llvm.mlir"
@@ -482,7 +661,14 @@ def llvmmlir_to_llir(llvm_mlir: str, metadata, opt):
         llvm_mlir_path.write_text(llvm_mlir)
         mlir_translate_path = _get_mlir_path("bin", "mlir-translate")
         subprocess.check_call(
-            [mlir_translate_path, str(llvm_mlir_path), "--mlir-to-llvmir", "-o", str(llir_path)]
+            [
+                mlir_translate_path,
+                "--allow-unregistered-dialect",
+                str(llvm_mlir_path),
+                "--mlir-to-llvmir",
+                "-o",
+                str(llir_path),
+            ]
         )
         llir = llir_path.read_text()
         _emit_artifact(metadata, opt, "kernel.ll", llir)
@@ -578,7 +764,8 @@ def cpuasm_to_cpuelf(cpuasm: str, metadata, opt):
             "qemu_scalar_args": metadata.get("qemu_scalar_args", 0),
             "qemu_trailing_launch_args": metadata.get("qemu_trailing_launch_args", 0),
             "qemu_launch_arg_layout": metadata.get("qemu_launch_arg_layout", ""),
-            "qemu_launcher_version": "ttadapter-abi-v2",
+            "qemu_explicit_abi_args": metadata.get("qemu_explicit_abi_args", []),
+            "qemu_launcher_version": metadata.get("qemu_launcher_version", "ttadapter-abi-v2"),
         }
         guest_src = _generate_riscv_guest_src(
             signature_items, metadata["kernel_name"], packed_metadata
@@ -1247,6 +1434,7 @@ class NPUOptions:
 @dataclass(frozen=True)
 class CPUOptions:
     debug: bool = False
+    sanitize_overflow: bool = True
     llvm_version: int = 15
     kernel_name: str = "triton_"
     binary_ext: str = "cpuasm"
@@ -1277,10 +1465,22 @@ class CPUOptions:
     enable_warp_specialization: bool = False
     enable_persistent: bool = False
     optimize_epilogue: bool = False
+    auto_blockify_size: int = 1
+    compile_on_910_95: bool = is_compile_on_910_95
+    optimize_dynamic_offset: bool = False
+    enable_mask_fallback_conversion: bool = False
+    enable_nd2nz_on_vector: bool = False
     enable_fp_fusion: bool = True
     allow_fp8e4nv: bool = False
+    supported_fp8_dtypes: Tuple[str] = ("fp8e5", "fp8e4b15", "fp8e4nv", "fp8e4b8", "fp8e5b16")
+    deprecated_fp8_dtypes: Tuple[str] = ()
+    default_dot_input_precision: str = "ieee"
+    allowed_dot_input_precisions: Tuple[str] = ("ieee", "hf32")
     max_num_imprecise_acc_default: int = 0
     extern_libs: dict = None
+    enable_select_analysis: bool = True
+    add_auto_scheduling: bool = False
+    force_simt_template: bool = False
 
     def __post_init__(self):
         env_partition_workers = os.getenv("TRITON_QEMU_PARTITION_WORKERS")
@@ -1448,7 +1648,8 @@ class AscendBackend(BaseBackend):
                 "qemu_scalar_args": getattr(metadata, "qemu_scalar_args", 0),
                 "qemu_trailing_launch_args": getattr(metadata, "qemu_trailing_launch_args", 0),
                 "qemu_launch_arg_layout": getattr(metadata, "qemu_launch_arg_layout", ""),
-                "qemu_launcher_version": "ttadapter-abi-v2",
+                "qemu_explicit_abi_args": getattr(metadata, "qemu_explicit_abi_args", []),
+                "qemu_launcher_version": getattr(metadata, "qemu_launcher_version", "ttadapter-abi-v2"),
             }
         # collect necessary metadata to launch kernels
         # TORCHINDUCTOR_UNIQUE_KERNEL_NAMES=1 could set unique name.
@@ -1510,32 +1711,27 @@ class AscendBackend(BaseBackend):
                 )
         else:
             stages["ttir"] = lambda src, metadata: make_ttir(src, metadata, options)
-            stages["hivm"] = lambda src, metadata: ttir_to_hivm(
+            stages["ttadapter"] = lambda src, metadata: ttir_to_linalg(
+                src, metadata, options
+            )
+            stages["hivm"] = lambda src, metadata: ttadapter_to_hivm(
                 src, metadata, options
             )
             if options.stop_after_hivm:
                 return
             if _is_riscv_target(options):
-                stages["llvmmlir"] = lambda src, metadata: hivm_to_llvmmlir(
-                    src, metadata, options
-                )
-                stages["llir"] = lambda src, metadata: llvmmlir_to_llir(
-                    src, metadata, options
-                )
-                stages["cpuasm"] = lambda src, metadata: llir_to_cpuasm(
-                    src, metadata, options
-                )
-                stages["cpuelf"] = lambda src, metadata: cpuasm_to_cpuelf(
+                stages["llir"] = lambda src, metadata: hivm_to_llir(
                     src, metadata, options
                 )
             else:
-                stages["ttadapter"] = lambda src, metadata: ttir_to_linalg(
-                    src, metadata, options
-                )
                 stages["llir"] = lambda src, metadata: linalg_to_llir(
                     src, metadata, options
                 )
-                stages["cpuasm"] = lambda src, metadata: llir_to_cpuasm(
+            stages["cpuasm"] = lambda src, metadata: llir_to_cpuasm(
+                src, metadata, options
+            )
+            if _is_riscv_target(options):
+                stages["cpuelf"] = lambda src, metadata: cpuasm_to_cpuelf(
                     src, metadata, options
                 )
 
