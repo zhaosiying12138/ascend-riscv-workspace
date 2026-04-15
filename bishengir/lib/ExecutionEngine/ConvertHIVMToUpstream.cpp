@@ -18,8 +18,10 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -125,6 +127,107 @@ static ShapedValue reallocShapedValue(PatternRewriter &rewriter,
                                       const Type newElementType = nullptr) {
   return reallocShapedValue(
       rewriter, value, loc, [](auto) { return nullptr; }, newElementType);
+}
+
+static bool isZeroIntegerLikeValue(Value value) {
+  if (!value)
+    return false;
+  Attribute attr;
+  if (!matchPattern(value, m_Constant(&attr)))
+    return false;
+  if (auto intAttr = dyn_cast<IntegerAttr>(attr))
+    return intAttr.getValue().isZero();
+  return false;
+}
+
+static arith::CmpFPredicate getCmpFPredicate(hivm::CompareMode mode) {
+  switch (mode) {
+  case hivm::CompareMode::EQ:
+    return arith::CmpFPredicate::OEQ;
+  case hivm::CompareMode::NE:
+    return arith::CmpFPredicate::ONE;
+  case hivm::CompareMode::LT:
+    return arith::CmpFPredicate::OLT;
+  case hivm::CompareMode::GT:
+    return arith::CmpFPredicate::OGT;
+  case hivm::CompareMode::GE:
+    return arith::CmpFPredicate::OGE;
+  case hivm::CompareMode::LE:
+    return arith::CmpFPredicate::OLE;
+  }
+  llvm_unreachable("Unhandled floating-point compare mode");
+}
+
+static arith::CmpIPredicate getCmpIPredicate(hivm::CompareMode mode) {
+  switch (mode) {
+  case hivm::CompareMode::EQ:
+    return arith::CmpIPredicate::eq;
+  case hivm::CompareMode::NE:
+    return arith::CmpIPredicate::ne;
+  case hivm::CompareMode::LT:
+    return arith::CmpIPredicate::slt;
+  case hivm::CompareMode::GT:
+    return arith::CmpIPredicate::sgt;
+  case hivm::CompareMode::GE:
+    return arith::CmpIPredicate::sge;
+  case hivm::CompareMode::LE:
+    return arith::CmpIPredicate::sle;
+  }
+  llvm_unreachable("Unhandled integer compare mode");
+}
+
+static LogicalResult validateVCastForUpstream(hivm::VCastOp op) {
+  if (op.getRoundMode() != hivm::RoundMode::RINT &&
+      op.getCast() != hivm::TypeFn::bitcast)
+    return op.emitOpError(
+        "execution-engine upstream lowering only supports RINT round mode");
+  return success();
+}
+
+static Value createCastValue(OpBuilder &builder, Location loc, Value input,
+                             Type dstType, hivm::TypeFn castMode) {
+  Type srcType = input.getType();
+  if (srcType == dstType)
+    return input;
+  if (castMode == hivm::TypeFn::bitcast)
+    return builder.create<arith::BitcastOp>(loc, dstType, input);
+
+  auto srcFloat = dyn_cast<FloatType>(srcType);
+  auto dstFloat = dyn_cast<FloatType>(dstType);
+  auto srcInt = dyn_cast<IntegerType>(srcType);
+  auto dstInt = dyn_cast<IntegerType>(dstType);
+
+  if (srcFloat && dstFloat) {
+    if (srcFloat.getWidth() < dstFloat.getWidth())
+      return builder.create<arith::ExtFOp>(loc, dstType, input);
+    return builder.create<arith::TruncFOp>(loc, dstType, input);
+  }
+
+  if (srcFloat && dstInt) {
+    if (castMode == hivm::TypeFn::cast_unsigned)
+      return builder.create<arith::FPToUIOp>(loc, dstType, input);
+    return builder.create<arith::FPToSIOp>(loc, dstType, input);
+  }
+
+  if (srcInt && dstFloat) {
+    if (castMode == hivm::TypeFn::cast_unsigned)
+      return builder.create<arith::UIToFPOp>(loc, dstType, input);
+    return builder.create<arith::SIToFPOp>(loc, dstType, input);
+  }
+
+  if (srcInt && dstInt) {
+    if (srcInt.getWidth() == dstInt.getWidth())
+      return input;
+    if (srcInt.getWidth() < dstInt.getWidth()) {
+      if (castMode == hivm::TypeFn::cast_unsigned)
+        return builder.create<arith::ExtUIOp>(loc, dstType, input);
+      return builder.create<arith::ExtSIOp>(loc, dstType, input);
+    }
+    return builder.create<arith::TruncIOp>(loc, dstType, input);
+  }
+
+  llvm::report_fatal_error("Unsupported vcast operand types for upstream "
+                           "execution-engine lowering");
 }
 
 template <typename Op> struct EraseOpPattern : public OpRewritePattern<Op> {
@@ -550,6 +653,177 @@ struct RewriteVReduceOp : public OpRewritePattern<hivm::VReduceOp> {
   }
 };
 
+struct RewriteGetBlockIdxToLoop : public OpRewritePattern<func::FuncOp> {
+  using OpRewritePattern<func::FuncOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(func::FuncOp funcOp,
+                                PatternRewriter &rewriter) const final {
+    Region &funcRegion = funcOp.getBody();
+    if (!funcRegion.hasOneBlock())
+      return rewriter.notifyMatchFailure(funcOp,
+                                         "requires a single-block function");
+    if (funcOp.getNumResults() != 0)
+      return rewriter.notifyMatchFailure(
+          funcOp, "only supports Triton-style kernels with no return values");
+
+    llvm::SmallVector<Operation *> originalOps;
+    for (Operation &op : funcRegion.front().without_terminator())
+      originalOps.push_back(&op);
+
+    if (!llvm::any_of(originalOps, [](Operation *op) {
+          return isa<hivm::GetBlockIdxOp>(op);
+        }))
+      return rewriter.notifyMatchFailure(
+          funcOp, "function body does not use hivm.hir.get_block_idx");
+
+    constexpr int gridArgNum = 3;
+    auto args = funcOp.getArguments();
+    if (funcOp.getNumArguments() < gridArgNum)
+      return rewriter.notifyMatchFailure(
+          funcOp, "missing trailing Triton grid arguments");
+
+    auto loc = funcOp.getLoc();
+    rewriter.setInsertionPointToStart(&funcRegion.front());
+    auto lowerBound = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+    auto step = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+    Value totalBlocks = rewriter.create<arith::ConstantOp>(
+        loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(1));
+    for (int i = 0; i < gridArgNum; ++i)
+      totalBlocks = rewriter.create<arith::MulIOp>(
+          loc, totalBlocks, *(args.end() - gridArgNum + i));
+    auto upperBound =
+        rewriter.create<arith::IndexCastOp>(loc, rewriter.getIndexType(),
+                                            totalBlocks);
+
+    auto launchLoop =
+        rewriter.create<scf::ForOp>(loc, lowerBound, upperBound, step);
+    Block &loopBlock = launchLoop.getRegion().front();
+    Operation *yieldOp = loopBlock.getTerminator();
+
+    rewriter.setInsertionPointToStart(&loopBlock);
+    for (Operation *op : originalOps) {
+      if (auto getBlockIdxOp = dyn_cast<hivm::GetBlockIdxOp>(op)) {
+        auto blockIdx = rewriter.create<arith::IndexCastOp>(
+            op->getLoc(), rewriter.getI64Type(), launchLoop.getInductionVar());
+        rewriter.replaceOp(getBlockIdxOp, blockIdx);
+        op = blockIdx.getOperation();
+      }
+      op->moveBefore(yieldOp);
+    }
+
+    return success();
+  }
+};
+
+struct RewriteMmadL1Op : public OpRewritePattern<hivm::MmadL1Op> {
+  using OpRewritePattern<hivm::MmadL1Op>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(hivm::MmadL1Op op,
+                                PatternRewriter &rewriter) const final {
+    if (op.getPerChannelBias())
+      return rewriter.notifyMatchFailure(
+          op, "per-channel bias is not supported by upstream matmul lowering");
+    if (!op.getSyncRelatedArgs().empty())
+      return rewriter.notifyMatchFailure(
+          op, "sync-related args are not supported by upstream matmul lowering");
+    if (!isZeroIntegerLikeValue(op.getRealM()) ||
+        !isZeroIntegerLikeValue(op.getRealK()) ||
+        !isZeroIntegerLikeValue(op.getRealN()))
+      return rewriter.notifyMatchFailure(
+          op, "non-zero real tile sizes are not yet supported");
+
+    auto aType = dyn_cast<ShapedType>(op.getA().getType());
+    auto bType = dyn_cast<ShapedType>(op.getB().getType());
+    auto cType = dyn_cast<ShapedType>(op.getC().getType());
+    if (!aType || !bType || !cType || !aType.hasRank() || !bType.hasRank() ||
+        !cType.hasRank() || aType.getRank() != 2 || bType.getRank() != 2 ||
+        cType.getRank() != 2)
+      return rewriter.notifyMatchFailure(
+          op, "only rank-2 matmul kernels are supported");
+    if (op.getATranspose() && op.getBTranspose())
+      return rewriter.notifyMatchFailure(
+          op, "double-transposed matmul is not yet supported");
+
+    SmallVector<Value> inputs{op.getA(), op.getB()};
+    SmallVector<Value> outputs{op.getC()};
+    if (op.getATranspose()) {
+      rewriter.replaceOpWithNewOp<linalg::MatmulTransposeAOp>(
+          op, op.getResultTypes(), inputs, outputs);
+      return success();
+    }
+    if (op.getBTranspose()) {
+      rewriter.replaceOpWithNewOp<linalg::MatmulTransposeBOp>(
+          op, op.getResultTypes(), inputs, outputs);
+      return success();
+    }
+    rewriter.replaceOpWithNewOp<linalg::MatmulOp>(op, op.getResultTypes(),
+                                                  inputs, outputs);
+    return success();
+  }
+};
+
+struct RewriteVCmpOp final
+    : public GenericPreprocessAndRewrite<hivm::VCmpOp> {
+  using GenericPreprocessAndRewrite<hivm::VCmpOp>::GenericPreprocessAndRewrite;
+
+  LogicalResult rewriteFromGeneric(hivm::VCmpOp op,
+                                   SmallVector<Value> &&preprocessedOperands,
+                                   PatternRewriter &rewriter) const final {
+    assert(op.getDst().size() == 1 && "vcmp expects a single destination");
+    auto dstElementType =
+        getElementTypeOrSelf(op.getDst()[0].getType());
+    rewriter.replaceOpWithNewOp<linalg::MapOp>(
+        op, preprocessedOperands, op.getDst()[0],
+        [cmpMode = op.getCompareMode(), dstElementType](OpBuilder &builder,
+                                                        Location loc,
+                                                        ValueRange operands) {
+          assert(operands.size() == 2 && "vcmp expects 2 inputs");
+          Value predicate;
+          if (isa<FloatType>(operands[0].getType())) {
+            predicate = builder.create<arith::CmpFOp>(
+                loc, getCmpFPredicate(cmpMode), operands[0], operands[1]);
+          } else {
+            predicate = builder.create<arith::CmpIOp>(
+                loc, getCmpIPredicate(cmpMode), operands[0], operands[1]);
+          }
+          Value result = predicate;
+          if (dstElementType != predicate.getType())
+            result = builder.create<arith::ExtUIOp>(loc, dstElementType,
+                                                    predicate);
+          builder.create<linalg::YieldOp>(loc, result);
+        });
+    return success();
+  }
+};
+
+struct RewriteVCastOp final
+    : public GenericPreprocessAndRewrite<hivm::VCastOp> {
+  using GenericPreprocessAndRewrite<hivm::VCastOp>::GenericPreprocessAndRewrite;
+
+  LogicalResult rewriteFromGeneric(hivm::VCastOp op,
+                                   SmallVector<Value> &&preprocessedOperands,
+                                   PatternRewriter &rewriter) const final {
+    if (failed(validateVCastForUpstream(op)))
+      return failure();
+
+    assert(op.getDst().size() == 1 && "vcast expects a single destination");
+    auto dstElementType =
+        getElementTypeOrSelf(op.getDst()[0].getType());
+    rewriter.replaceOpWithNewOp<linalg::MapOp>(
+        op, preprocessedOperands, op.getDst()[0],
+        [dstElementType, castMode = op.getCast()](OpBuilder &builder,
+                                                  Location loc,
+                                                  ValueRange operands) {
+          assert(operands.size() == 1 && "vcast expects 1 input");
+          Value result =
+              createCastValue(builder, loc, operands[0], dstElementType,
+                              castMode);
+          builder.create<linalg::YieldOp>(loc, result);
+        });
+    return success();
+  }
+};
+
 struct RewriteVTransposeOp : public OpRewritePattern<hivm::VTransposeOp> {
 
   using OpRewritePattern<hivm::VTransposeOp>::OpRewritePattern;
@@ -681,6 +955,30 @@ struct RewriteVConcatOp : public OpRewritePattern<hivm::VConcatOp> {
   }
 };
 
+struct RewriteStoreOp : public OpRewritePattern<hivm::StoreOp> {
+  using OpRewritePattern<hivm::StoreOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(hivm::StoreOp op,
+                                PatternRewriter &rewriter) const final {
+    if (op.hasPureTensorSemantics() || op.hasPureBufferSemantics()) {
+      rewriter.replaceOpWithNewOp<linalg::CopyOp>(op, op.getResultTypes(),
+                                                  ValueRange(op.getSrc()),
+                                                  ValueRange(op.getDst()));
+      return success();
+    }
+
+    if (!isa<TensorType>(op.getSrc().getType()) ||
+        !isa<MemRefType>(op.getDst().getType()))
+      return rewriter.notifyMatchFailure(
+          op, "only tensor-to-memref mixed semantics are supported");
+
+    rewriter.replaceOpWithNewOp<bufferization::MaterializeInDestinationOp>(
+        op, Type(), op.getSrc(), op.getDst(), UnitAttr(),
+        rewriter.getUnitAttr());
+    return success();
+  }
+};
+
 struct RewriteVArangeOp : public OpRewritePattern<hivm::VArangeOp> {
 
   using OpRewritePattern<hivm::VArangeOp>::OpRewritePattern;
@@ -701,9 +999,19 @@ struct RewriteLoadOp : public OpRewritePattern<hivm::LoadOp> {
                                 PatternRewriter &rewriter) const final {
     if (const auto padMode = op.getPadModeAttr();
         !padMode || padMode.getPadmode() == hivm::PadMode::PadNull) {
-      rewriter.replaceOpWithNewOp<linalg::CopyOp>(op, op.getResultTypes(),
-                                                  ValueRange(op.getSrc()),
-                                                  ValueRange(op.getDst()));
+      if (isa<MemRefType>(op.getSrc().getType()) &&
+          isa<MemRefType>(op.getDst().getType())) {
+        auto srcTensor = rewriter.create<bufferization::ToTensorOp>(
+            op.getLoc(), op.getSrc(), rewriter.getUnitAttr(), nullptr);
+        rewriter.replaceOpWithNewOp<bufferization::MaterializeInDestinationOp>(
+            op, Type(), srcTensor, op.getDst(), UnitAttr(),
+            rewriter.getUnitAttr());
+        return success();
+      }
+
+      rewriter.replaceOpWithNewOp<linalg::CopyOp>(
+          op, op.getResultTypes(), ValueRange(op.getSrc()),
+          ValueRange(op.getDst()));
       return success();
     }
 
@@ -1072,6 +1380,14 @@ struct ConvertHIVMToUpstream
   void runOnOperation() override {
     auto &ctx = getContext();
 
+    RewritePatternSet preprocessPatterns(&ctx);
+    preprocessPatterns.add<RewriteGetBlockIdxToLoop>(&ctx);
+    if (failed(applyPatternsGreedily(getOperation(),
+                                     std::move(preprocessPatterns)))) {
+      signalPassFailure();
+      return;
+    }
+
     if (failed(applyTypeConversion())) {
       signalPassFailure();
       return;
@@ -1097,8 +1413,7 @@ struct ConvertHIVMToUpstream
              RewriteFromGenericToGeneric<hivm::VTanhOp, linalg::TanhOp>,
              RewriteFromGenericToGeneric<hivm::VRecOp, linalg::ReciprocalOp>,
              RewriteFromGenericToGeneric<hivm::VSelOp, linalg::SelectOp>,
-             RewriteFromGenericToGeneric<hivm::VErfOp, linalg::ErfOp>,
-             RewriteFromGenericToGeneric<hivm::StoreOp, linalg::CopyOp>>(&ctx);
+             RewriteFromGenericToGeneric<hivm::VErfOp, linalg::ErfOp>>(&ctx);
     patterns.add<RewriteElemwiseOp<hivm::VReluOp, hfusion::ElemwiseUnaryOp,
                                    hfusion::UnaryFn::relu>,
                  RewriteElemwiseOp<hivm::VNotOp, hfusion::ElemwiseUnaryOp,
@@ -1110,14 +1425,17 @@ struct ConvertHIVMToUpstream
         .add<RewriteVCumOp<hivm::VCumprodOp, arith::MulIOp, arith::MulFOp, 1>,
              RewriteVCumOp<hivm::VCumsumOp, arith::AddIOp, arith::AddFOp, 0>>(
             &ctx);
-    patterns.add<RewriteVBrcOp, RewriteVTransposeOp, RewriteVArangeOp,
-                 RewriteVConcatOp, RewriteVReduceOp, RewriteLoadOp>(&ctx);
+    patterns.add<RewriteMmadL1Op, RewriteVCmpOp, RewriteVCastOp,
+                 RewriteVBrcOp, RewriteVTransposeOp, RewriteVArangeOp,
+                 RewriteVConcatOp, RewriteVReduceOp, RewriteStoreOp,
+                 RewriteLoadOp>(&ctx);
 
     ConversionTarget target(ctx);
     target.addIllegalDialect<hivm::HIVMDialect>();
     target.addLegalDialect<
         linalg::LinalgDialect, bufferization::BufferizationDialect,
-        tensor::TensorDialect, memref::MemRefDialect, arith::ArithDialect>();
+        tensor::TensorDialect, memref::MemRefDialect, arith::ArithDialect,
+        scf::SCFDialect>();
     target.markUnknownOpDynamicallyLegal([](Operation *) { return true; });
 
     if (failed(applyPartialConversion(getOperation(), target,

@@ -13,6 +13,7 @@ add_bishengir_library(BiShengIRMemRefTransforms
   MLIRMemRefPassIncGen
 
   LINK_LIBS PUBLIC
+  MLIRCopyOpInterface
   MLIRMemRefDialect
   MLIRIR
   MLIRDialect

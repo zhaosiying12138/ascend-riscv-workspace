@@ -49,6 +49,7 @@ add_bishengir_dialect_library(BiShengIRHIVMDialect
   LINK_LIBS PUBLIC
   BiShengIRAnnotationDialect
   MLIRArithDialect
+  MLIRCopyOpInterface
   MLIRDestinationStyleOpInterface
   MLIRLinalgDialect
   MLIRLLVMDialect

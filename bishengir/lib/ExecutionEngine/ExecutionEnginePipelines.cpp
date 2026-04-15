@@ -144,10 +144,9 @@ void execution_engine::buildCPURunnerPipeline(
   pm.addPass(annotation::createAnnotationLoweringPass());
   pm.addPass(memref::createExpandStridedMetadataPass());
   if (isRiscvVectorTarget(options)) {
-    static constexpr int64_t kRvvVectorSizes[] = {128};
     pm.addPass(createConvertLinalgToAffineLoopsPass());
     affine::AffineVectorizeOptions vectorizeOptions;
-    vectorizeOptions.vectorSizes = kRvvVectorSizes;
+    vectorizeOptions.vectorSizes = {128};
     pm.addNestedPass<func::FuncOp>(affine::createAffineVectorize(vectorizeOptions));
   } else {
     pm.addPass(createConvertLinalgToLoopsPass());

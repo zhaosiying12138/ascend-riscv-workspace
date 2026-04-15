@@ -102,6 +102,7 @@ add_bishengir_dialect_library(BiShengIRHIVMTransforms
   MLIRAffineTransforms
   MLIRArithDialect
   MLIRArithUtils
+  MLIRCopyOpInterface
   BiShengIRAnnotationDialect
   MLIRBufferizationDialect
   MLIRBufferizationTransforms

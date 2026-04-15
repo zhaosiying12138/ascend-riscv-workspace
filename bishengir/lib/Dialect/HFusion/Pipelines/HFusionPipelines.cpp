@@ -71,7 +71,9 @@ canonicalizationPipeline(OpPassManager &pm,
                          DisableCanonicalizationPhase phase = NoRestriction) {
   pm.addPass(createCSEPass());
   CanonicalizerOptions options;
-  options.disabledPatterns = phaseToDisabledMap[phase];
+  auto &disabledPatterns = phaseToDisabledMap[phase];
+  options.disabledPatterns.assign(disabledPatterns.begin(),
+                                  disabledPatterns.end());
   pm.addPass(bishengir::createExtendedCanonicalizerPass(options));
   pm.nest<func::FuncOp>().addPass(tensor::createNormalizeTensorOpsPass());
 }
@@ -230,7 +232,8 @@ static void hfusionAutoSchedulePipeline(OpPassManager &pm,
   autoScheduleOptions.enableDeterministicComputing =
       options.enableDeterministicComputing;
   autoScheduleOptions.maxBufferCntTuning = options.hfusionMaxBufferCountTuning;
-  autoScheduleOptions.cubeTilingTuning = options.cubeTilingTuning;
+  autoScheduleOptions.cubeTilingTuning.assign(options.cubeTilingTuning.begin(),
+                                              options.cubeTilingTuning.end());
   autoScheduleOptions.enableCountBufferDmaOpt =
       options.enableHfusionCountBufferDmaOpt;
   autoScheduleOptions.externalTilingFuncPath = options.externalTilingFuncPath;
