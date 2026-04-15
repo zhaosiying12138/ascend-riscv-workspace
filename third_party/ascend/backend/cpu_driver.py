@@ -840,6 +840,10 @@ static void trace_byte_window(const char *label, const unsigned char *base, s64 
     trace_literal(" caller-sp=");
     trace_hex_u64((ulong)callerSp);
     trace_literal("\\n");
+    if (callerFrame != (char *)0) {
+      trace_qword_window("TRACE next-head-direct-arm frame", (const ulong *)(callerFrame - 0x150), 16);
+      trace_byte_window("TRACE next-head-direct-arm scratch", (const unsigned char *)(callerFrame - 0xc8), 16);
+    }
   }
   if (traceExpectDeallocPost && size == 65600ul) {
     char *liveBase = (char *)0;
@@ -907,8 +911,22 @@ static void trace_byte_window(const char *label, const unsigned char *base, s64 
         traceNextHeadMallocCallerRa = callerRa;
         traceNextHeadMallocCallerFp = (ulong)callerFrame;
         traceNextHeadMallocCallerSp = (ulong)callerSp;
-        *(ulong *)(callerFrame - 0x108) = 0;
-        *(ulong *)(callerFrame - 0xf0) = 0;
+        if (callerFrame != (char *)0) {
+          trace_literal("TRACE next-head-malloc-rewrite slots-pre -0x108=");
+          trace_hex_u64(*(const ulong *)(callerFrame - 0x108));
+          trace_literal(" -0xf0=");
+          trace_hex_u64(*(const ulong *)(callerFrame - 0xf0));
+          trace_literal("\\n");
+          *(ulong *)(callerFrame - 0x108) = 0;
+          *(ulong *)(callerFrame - 0xf0) = 0;
+          trace_literal("TRACE next-head-malloc-rewrite slots-post -0x108=");
+          trace_hex_u64(*(const ulong *)(callerFrame - 0x108));
+          trace_literal(" -0xf0=");
+          trace_hex_u64(*(const ulong *)(callerFrame - 0xf0));
+          trace_literal("\\n");
+          trace_qword_window("TRACE next-head-malloc-rewrite frame", (const ulong *)(callerFrame - 0x150), 16);
+          trace_byte_window("TRACE next-head-malloc-rewrite scratch", (const unsigned char *)(callerFrame - 0xc8), 16);
+        }
         rewrittenLaterNextHeadRa = callerRa + 8ul;
         trace_literal("TRACE next-head-malloc-rewrite caller-ra=");
         trace_hex_u64(callerRa);
@@ -1175,6 +1193,55 @@ __attribute__((used, noinline)) void __triton_trace_next_head_post_bypass_extend
     trace_literal("TRACE next-head-post-bypass out-buf-untracked=");
     trace_hex_u64(liveS4);
     trace_literal("\\n");
+  }
+}
+
+__attribute__((used, noinline)) void __triton_trace_next_head_store_rewrite_pre(
+    ulong callerRa, ulong resumeRa, ulong liveFp, ulong liveSp, ulong liveS4, ulong liveS9, ulong altBase) {
+  trace_literal("TRACE next-head-store-rewrite-pre caller-ra=");
+  trace_hex_u64(callerRa);
+  trace_literal(" resume-ra=");
+  trace_hex_u64(resumeRa);
+  trace_literal(" live-fp=");
+  trace_hex_u64(liveFp);
+  trace_literal(" live-sp=");
+  trace_hex_u64(liveSp);
+  trace_literal(" s4=");
+  trace_hex_u64(liveS4);
+  trace_literal(" s9=");
+  trace_hex_u64(liveS9);
+  trace_literal(" alt-base=");
+  trace_hex_u64(altBase);
+  trace_literal("\\n");
+  if (liveFp != 0) {
+    trace_qword_window("TRACE next-head-store-rewrite-pre frame", (const ulong *)(liveFp - 0xc0), 8);
+    trace_byte_window("TRACE next-head-store-rewrite-pre scratch", (const unsigned char *)(liveFp - 0xc8), 16);
+  }
+}
+
+__attribute__((used, noinline)) void __triton_trace_next_head_store_rewrite_post(
+    ulong callerRa, ulong resumeRa, ulong liveFp, ulong preSp, ulong postSp, ulong postS4, ulong postS9,
+    ulong altBase) {
+  trace_literal("TRACE next-head-store-rewrite-post caller-ra=");
+  trace_hex_u64(callerRa);
+  trace_literal(" resume-ra=");
+  trace_hex_u64(resumeRa);
+  trace_literal(" live-fp=");
+  trace_hex_u64(liveFp);
+  trace_literal(" pre-sp=");
+  trace_hex_u64(preSp);
+  trace_literal(" post-sp=");
+  trace_hex_u64(postSp);
+  trace_literal(" post-s4=");
+  trace_hex_u64(postS4);
+  trace_literal(" post-s9=");
+  trace_hex_u64(postS9);
+  trace_literal(" alt-base=");
+  trace_hex_u64(altBase);
+  trace_literal("\\n");
+  if (liveFp != 0) {
+    trace_qword_window("TRACE next-head-store-rewrite-post frame", (const ulong *)(liveFp - 0xc0), 8);
+    trace_byte_window("TRACE next-head-store-rewrite-post scratch", (const unsigned char *)(liveFp - 0xc8), 16);
   }
 }
 

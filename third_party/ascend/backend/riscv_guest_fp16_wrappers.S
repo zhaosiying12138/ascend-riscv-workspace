@@ -6,6 +6,8 @@
     .extern traceNextHeadPostBypassResumeRa
     .extern __triton_trace_next_head_extendhfsf2
     .extern __triton_trace_next_head_post_bypass_extendhfsf2
+    .extern __triton_trace_next_head_store_rewrite_pre
+    .extern __triton_trace_next_head_store_rewrite_post
     .globl __triton_riscv_extendhfsf2_bits
     .type __triton_riscv_extendhfsf2_bits,@function
 __triton_riscv_extendhfsf2_bits:
@@ -158,10 +160,84 @@ __extendhfsf2:
     li t4, 7
     bne t2, t4, .Lextendhfsf2_commit_resume
     addi t6, s0, -0x500
-    beq s4, sp, .Lextendhfsf2_rebase_s4
-    beq s9, sp, .Lextendhfsf2_rebase_s9
+    addi sp, sp, -32
+    sd ra, 24(sp)
+    sd a0, 16(sp)
+    sd t3, 8(sp)
+    mv a0, ra
+    mv a1, t3
+    mv a2, s0
+    addi a3, sp, 32
+    mv a4, s4
+    mv a5, s9
+    mv a6, t6
+    call __triton_trace_next_head_store_rewrite_pre
+    ld t3, 8(sp)
+    ld a0, 16(sp)
+    ld ra, 24(sp)
+    addi sp, sp, 32
+    addi t6, s0, -0x500
+    beq s4, sp, .Lextendhfsf2_trace_post_s4
+    beq s9, sp, .Lextendhfsf2_trace_post_s9
+.Lextendhfsf2_trace_post_no_rebase:
+    addi sp, sp, -32
+    sd ra, 24(sp)
+    sd a0, 16(sp)
+    sd t3, 8(sp)
+    mv a0, ra
+    mv a1, t3
+    mv a2, s0
+    addi a3, sp, 32
+    addi a4, sp, 32
+    mv a5, s4
+    mv a6, s9
+    mv a7, t6
+    call __triton_trace_next_head_store_rewrite_post
+    ld t3, 8(sp)
+    ld a0, 16(sp)
+    ld ra, 24(sp)
+    addi sp, sp, 32
     j .Lextendhfsf2_disable_final_bypass
+.Lextendhfsf2_trace_post_s4:
+    addi sp, sp, -32
+    sd ra, 24(sp)
+    sd a0, 16(sp)
+    sd t3, 8(sp)
+    mv a0, ra
+    mv a1, t3
+    mv a2, s0
+    addi a3, sp, 32
+    mv a4, t6
+    mv a5, t6
+    mv a6, s9
+    mv a7, t6
+    call __triton_trace_next_head_store_rewrite_post
+    ld t3, 8(sp)
+    ld a0, 16(sp)
+    ld ra, 24(sp)
+    addi sp, sp, 32
+    j .Lextendhfsf2_rebase_s4
+.Lextendhfsf2_trace_post_s9:
+    addi sp, sp, -32
+    sd ra, 24(sp)
+    sd a0, 16(sp)
+    sd t3, 8(sp)
+    mv a0, ra
+    mv a1, t3
+    mv a2, s0
+    addi a3, sp, 32
+    mv a4, t6
+    mv a5, s4
+    mv a6, t6
+    mv a7, t6
+    call __triton_trace_next_head_store_rewrite_post
+    ld t3, 8(sp)
+    ld a0, 16(sp)
+    ld ra, 24(sp)
+    addi sp, sp, 32
+    j .Lextendhfsf2_rebase_s9
 .Lextendhfsf2_rebase_s4:
+    addi t6, s0, -0x500
     mv s4, t6
     mv sp, t6
 .Lextendhfsf2_disable_final_bypass:
@@ -169,6 +245,7 @@ __extendhfsf2:
     sw zero, 0(t1)
     j .Lextendhfsf2_commit_resume
 .Lextendhfsf2_rebase_s9:
+    addi t6, s0, -0x500
     mv s9, t6
     mv sp, t6
     lla t1, traceEnableNextHeadStoreBypass

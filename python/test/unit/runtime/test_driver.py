@@ -374,22 +374,23 @@ def test_riscv_guest_fp16_wrappers_use_register_moves():
     assert ".extern traceEnableNextHeadStoreBypass" in wrapper_src
     assert ".extern traceNextHeadStoreBypassIndex" in wrapper_src
     assert ".extern traceNextHeadPostBypassResumeRa" in wrapper_src
+    assert ".extern __triton_trace_next_head_store_rewrite_pre" in wrapper_src
+    assert ".extern __triton_trace_next_head_store_rewrite_post" in wrapper_src
     assert "call __triton_maybe_bypass_next_head_extend_store" not in wrapper_src
     assert "bge t2, t4, .Lextendhfsf2_disable_bypass" in wrapper_src
     assert "sw a0, 0(t3)" in wrapper_src
     assert "addi t3, ra, 4" in wrapper_src
     assert "addi t6, s0, -0x500" in wrapper_src
-    assert "beq s4, sp, .Lextendhfsf2_rebase_s4" in wrapper_src
-    assert "beq s9, sp, .Lextendhfsf2_rebase_s9" in wrapper_src
+    assert "call __triton_trace_next_head_store_rewrite_pre" in wrapper_src
+    assert "call __triton_trace_next_head_store_rewrite_post" in wrapper_src
+    assert "beq s4, sp, .Lextendhfsf2_trace_post_s4" in wrapper_src
+    assert "beq s9, sp, .Lextendhfsf2_trace_post_s9" in wrapper_src
     assert "mv s4, t6" in wrapper_src
     assert "mv s9, t6" in wrapper_src
     assert "mv sp, t6" in wrapper_src
     assert "call __triton_riscv_extendhfsf2_bits" not in wrapper_src
     assert "call __triton_trace_next_head_extendhfsf2" not in wrapper_src
     assert "call __triton_trace_next_head_post_bypass_extendhfsf2" not in wrapper_src
-    assert "addi sp, sp, -16" not in extend_section
-    assert "sd ra, 8(sp)" not in extend_section
-    assert "sd t3, 8(sp)" not in extend_section
     assert "sw t0, -0xb4(s0)" not in extend_section
     assert "sw t0, -0xac(s0)" not in extend_section
     assert "sw t0, -0xa4(s0)" not in extend_section
@@ -472,6 +473,7 @@ def test_explicit_guest_memref_copy_trace_reads_live_regs_and_rewrites_repaired_
     assert "traceNextHeadStoreBypassIndex = 0;" in src
     assert "callerRa == 0x15daaul" in src
     assert 'trace_literal("TRACE next-head-direct-arm caller-ra=");' in src
+    assert 'trace_qword_window("TRACE next-head-direct-arm frame", (const ulong *)(callerFrame - 0x150), 16);' in src
     assert "traceNextHeadPostBypassResumeRa = resumeRa;" in src
     assert "rewrittenLaterNextHeadRa = callerRa + 8ul;" in src
     assert "switch (idx) {" in src
@@ -485,6 +487,10 @@ def test_explicit_guest_memref_copy_trace_reads_live_regs_and_rewrites_repaired_
     assert "*(unsigned int *)((char *)liveFp - 0xa4) = (unsigned int)bits;" not in src
     assert "resumeRa = callerRa + 0xccul;" not in src
     assert 'trace_literal("TRACE next-head-malloc-rewrite caller-ra=");' in src
+    assert 'trace_literal("TRACE next-head-malloc-rewrite slots-pre -0x108=");' in src
+    assert 'trace_literal("TRACE next-head-malloc-rewrite slots-post -0x108=");' in src
+    assert 'trace_literal("TRACE next-head-store-rewrite-pre caller-ra=");' in src
+    assert 'trace_literal("TRACE next-head-store-rewrite-post caller-ra=");' in src
     assert "ulong mapSize = size == 0 ? 1 : size;" in src
 
 
