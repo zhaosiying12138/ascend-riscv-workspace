@@ -593,10 +593,22 @@ def _generate_riscv_explicit_hivm_guest_src(signature_items, kernel_name: str, p
     trace_malloc_rewrite_block = ""
     trace_dealloc_handoff_block = ""
     trace_next_head_extend_block = """int traceExpectNextHeadExtend = 0;
+int traceExpectNextHeadPostBypassExtend = 0;
 int traceEnableNextHeadStoreBypass = 0;
 int traceNextHeadStoreBypassIndex = 0;
 
 __attribute__((used, noinline)) void __triton_trace_next_head_extendhfsf2(
+    ulong callerRa, ulong liveFp, ulong liveS11, ulong liveS2, ulong liveS6, ulong liveS7, ulong liveT0) {
+  (void)callerRa;
+  (void)liveFp;
+  (void)liveS11;
+  (void)liveS2;
+  (void)liveS6;
+  (void)liveS7;
+  (void)liveT0;
+}
+
+__attribute__((used, noinline)) void __triton_trace_next_head_post_bypass_extendhfsf2(
     ulong callerRa, ulong liveFp, ulong liveS11, ulong liveS2, ulong liveS6, ulong liveS7, ulong liveT0) {
   (void)callerRa;
   (void)liveFp;
@@ -966,11 +978,13 @@ static void trace_byte_window(const char *label, const unsigned char *base, s64 
   }
 """
         trace_next_head_extend_block = """int traceExpectNextHeadExtend = 0;
+int traceExpectNextHeadPostBypassExtend = 0;
 int traceEnableNextHeadStoreBypass = 0;
 int traceNextHeadStoreBypassIndex = 0;
 static ulong traceNextHeadMallocCallerRa = 0;
 static ulong traceNextHeadMallocCallerFp = 0;
 static ulong traceNextHeadMallocCallerSp = 0;
+static ulong traceNextHeadPostBypassResumeRa = 0;
 
 __attribute__((used, noinline)) void __triton_trace_next_head_extendhfsf2(
     ulong callerRa, ulong liveFp, ulong liveS11, ulong liveS2, ulong liveS6, ulong liveS7, ulong liveT0) {
@@ -1056,17 +1070,83 @@ __attribute__((used, noinline)) void __triton_trace_next_head_extendhfsf2(
   }
 }
 
+__attribute__((used, noinline)) void __triton_trace_next_head_post_bypass_extendhfsf2(
+    ulong callerRa, ulong liveFp, ulong liveS11, ulong liveS2, ulong liveS6, ulong liveS7, ulong liveT0) {
+  char *allocBase = (char *)0;
+  ulong allocSize = 0;
+  ulong allocOffset = 0;
+  ulong slotBC = 0;
+  ulong slotB4 = 0;
+  ulong slotAC = 0;
+  ulong slotA4 = 0;
+  if (!traceExpectNextHeadPostBypassExtend)
+    return;
+  traceExpectNextHeadPostBypassExtend = 0;
+  trace_literal("TRACE next-head-post-bypass-extend resume-ra=");
+  trace_hex_u64(traceNextHeadPostBypassResumeRa);
+  trace_literal(" caller-ra=");
+  trace_hex_u64(callerRa);
+  trace_literal(" live-fp=");
+  trace_hex_u64(liveFp);
+  trace_literal(" s11=");
+  trace_hex_u64(liveS11);
+  trace_literal(" s2=");
+  trace_hex_u64(liveS2);
+  trace_literal(" s6=");
+  trace_hex_u64(liveS6);
+  trace_literal(" s7=");
+  trace_hex_u64(liveS7);
+  trace_literal(" t0=");
+  trace_hex_u64(liveT0);
+  trace_literal("\\n");
+  if (liveFp == 0) {
+    trace_literal("TRACE next-head-post-bypass missing-fp\\n");
+    return;
+  }
+  slotBC = *(const unsigned int *)(liveFp - 0xbc);
+  slotB4 = *(const unsigned int *)(liveFp - 0xb4);
+  slotAC = *(const unsigned int *)(liveFp - 0xac);
+  slotA4 = *(const unsigned int *)(liveFp - 0xa4);
+  trace_literal("TRACE next-head-post-bypass slots -0xbc=");
+  trace_hex_u64(slotBC);
+  trace_literal(" -0xb4=");
+  trace_hex_u64(slotB4);
+  trace_literal(" -0xac=");
+  trace_hex_u64(slotAC);
+  trace_literal(" -0xa4=");
+  trace_hex_u64(slotA4);
+  trace_literal("\\n");
+  trace_byte_window("TRACE next-head-post-bypass frame", (const unsigned char *)(liveFp - 0xc0), 32);
+  if (liveS11 != 0 && lookup_allocation((void *)liveS11, &allocBase, &allocSize, &allocOffset)) {
+    trace_literal("TRACE next-head-post-bypass aligned-buf base=");
+    trace_hex_u64((ulong)allocBase);
+    trace_literal(" size=");
+    trace_u64(allocSize);
+    trace_literal(" offset=");
+    trace_u64(allocOffset);
+    trace_literal("\\n");
+  } else {
+    trace_literal("TRACE next-head-post-bypass aligned-buf-untracked=");
+    trace_hex_u64(liveS11);
+    trace_literal("\\n");
+  }
+}
+
 __attribute__((used, noinline)) ulong __triton_maybe_bypass_next_head_extend_store(
     ulong callerRa, ulong liveFp, ulong bits) {
-  static const s64 slotOffsets[4] = { -0xc0, -0xb8, -0xb0, -0xa8 };
+  static const s64 slotOffsets[8] = { -0xc0, -0xb8, -0xb0, -0xa8, -0xbc, -0xb4, -0xac, -0xa4 };
   ulong resumeRa = 0;
   s64 slotOffset = 0;
-  if (!traceEnableNextHeadStoreBypass || liveFp == 0 || traceNextHeadStoreBypassIndex >= 4)
+  if (!traceEnableNextHeadStoreBypass || liveFp == 0 || traceNextHeadStoreBypassIndex >= 8)
     return 0;
   slotOffset = slotOffsets[traceNextHeadStoreBypassIndex];
   traceNextHeadStoreBypassIndex += 1;
   resumeRa = callerRa + 4ul;
-  if (traceNextHeadStoreBypassIndex >= 4)
+  if (traceNextHeadStoreBypassIndex == 4) {
+    traceExpectNextHeadPostBypassExtend = 1;
+    traceNextHeadPostBypassResumeRa = resumeRa;
+  }
+  if (traceNextHeadStoreBypassIndex >= 8)
     traceEnableNextHeadStoreBypass = 0;
   *(unsigned int *)((char *)liveFp + slotOffset) = (unsigned int)bits;
   trace_literal("TRACE next-head-store-bypass caller-ra=");

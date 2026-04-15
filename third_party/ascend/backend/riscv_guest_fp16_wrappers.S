@@ -1,6 +1,8 @@
     .text
     .extern traceExpectNextHeadExtend
+    .extern traceExpectNextHeadPostBypassExtend
     .extern __triton_trace_next_head_extendhfsf2
+    .extern __triton_trace_next_head_post_bypass_extendhfsf2
     .extern __triton_maybe_bypass_next_head_extend_store
     .globl __extendhfsf2
     .type __extendhfsf2,@function
@@ -12,7 +14,20 @@ __extendhfsf2:
     sd t0, 0(sp)
     lla t1, traceExpectNextHeadExtend
     lw t2, 0(t1)
+    bnez t2, .Lextendhfsf2_trace_first
+    lla t1, traceExpectNextHeadPostBypassExtend
+    lw t2, 0(t1)
     beqz t2, .Lextendhfsf2_convert
+    mv a0, ra
+    mv a1, s0
+    mv a2, s11
+    mv a3, s2
+    mv a4, s6
+    mv a5, s7
+    mv a6, t3
+    call __triton_trace_next_head_post_bypass_extendhfsf2
+    j .Lextendhfsf2_convert
+.Lextendhfsf2_trace_first:
     mv a0, ra
     mv a1, s0
     mv a2, s11
