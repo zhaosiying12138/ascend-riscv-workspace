@@ -589,6 +589,7 @@ def _generate_riscv_explicit_hivm_guest_src(signature_items, kernel_name: str, p
     trace_after_call = ""
     trace_malloc_block = ""
     trace_malloc_result_block = ""
+    trace_malloc_caller_block = ""
     trace_malloc_rewrite_block = ""
     memref_trace_block = ""
     memref_trace_ptr_block = ""
@@ -634,6 +635,60 @@ static void trace_s64(s64 value) {
     return;
   }
   trace_u64((ulong)value);
+}
+
+static void trace_hex_u64(ulong value) {
+  static const char hex_digits[] = "0123456789abcdef";
+  char buf[2 + (sizeof(ulong) * 2)];
+  int started = 0;
+  int len = 0;
+  buf[len++] = '0';
+  buf[len++] = 'x';
+  for (int shift = (int)(sizeof(ulong) * 8) - 4; shift >= 0; shift -= 4) {
+    unsigned int digit = (unsigned int)((value >> shift) & 0xfu);
+    if (!started && digit == 0 && shift != 0)
+      continue;
+    started = 1;
+    buf[len++] = hex_digits[digit];
+  }
+  if (!started)
+    buf[len++] = '0';
+  sys_write(2, buf, (ulong)len);
+}
+
+static ulong trace_read_sp(void) {
+  ulong value = 0;
+  asm volatile("mv %0, sp" : "=r"(value));
+  return value;
+}
+
+static ulong trace_read_fp(void) {
+  ulong value = 0;
+  asm volatile("mv %0, s0" : "=r"(value));
+  return value;
+}
+
+static ulong trace_read_ra(void) {
+  ulong value = 0;
+  asm volatile("mv %0, ra" : "=r"(value));
+  return value;
+}
+
+static void trace_qword_window(const char *label, const ulong *base, s64 wordCount) {
+  trace_literal(label);
+  trace_literal(" base=");
+  trace_hex_u64((ulong)base);
+  trace_literal("\\n");
+  for (s64 index = 0; index < wordCount; ++index) {
+    trace_literal(label);
+    trace_literal(" slot=");
+    trace_s64(index);
+    trace_literal(" addr=");
+    trace_hex_u64((ulong)(base + index));
+    trace_literal(" value=");
+    trace_hex_u64(base[index]);
+    trace_literal("\\n");
+  }
 }
 """
         trace_after_argc = """  trace_literal("TRACE argc=");
@@ -683,16 +738,46 @@ static void trace_s64(s64 value) {
   trace_u64(size);
   trace_literal("\\n");
 """
+        trace_malloc_caller_block = """  trace_literal("TRACE malloc caller-ra=");
+  trace_hex_u64(callerRa);
+  trace_literal(" caller-fp=");
+  trace_hex_u64((ulong)callerFrame);
+  trace_literal(" caller-sp=");
+  trace_hex_u64((ulong)callerSp);
+  trace_literal("\\n");
+  if (size == 65600ul || size == 32ul || size == 4ul || size == 0ul) {
+    trace_qword_window("TRACE malloc caller-sp", (const ulong *)callerSp, 8);
+    if (callerFrame != (char *)0)
+      trace_qword_window("TRACE malloc caller-fp", (const ulong *)(callerFrame - 64), 8);
+  }
+"""
         trace_malloc_rewrite_block = """    trace_literal("TRACE malloc rewrite caller=");
     trace_u64(callerRa);
     trace_literal(" resume=");
     trace_u64(*rewrittenRa);
     trace_literal("\\n");
 """
-        memref_trace_block = """  trace_literal("TRACE memrefCopy rank=");
+        memref_trace_block = """  ulong memrefCallerRa = 0;
+  ulong memrefCallerSp = 0;
+  ulong memrefCallerFp = 0;
+  asm volatile("mv %0, ra" : "=r"(memrefCallerRa));
+  asm volatile("mv %0, sp" : "=r"(memrefCallerSp));
+  asm volatile("mv %0, s0" : "=r"(memrefCallerFp));
+  trace_literal("TRACE memrefCopy caller-ra=");
+  trace_hex_u64(memrefCallerRa);
+  trace_literal(" caller-sp=");
+  trace_hex_u64(memrefCallerSp);
+  trace_literal(" caller-fp=");
+  trace_hex_u64(memrefCallerFp);
+  trace_literal("\\n");
+  trace_literal("TRACE memrefCopy rank=");
   trace_s64(rank);
   trace_literal(" elem=");
   trace_s64(elemSize);
+  trace_literal(" srcDesc=");
+  trace_hex_u64((ulong)srcArg->descriptor);
+  trace_literal(" dstDesc=");
+  trace_hex_u64((ulong)dstArg->descriptor);
   trace_literal(" srcBase=");
   trace_u64((ulong)src->base_ptr);
   trace_literal(" srcData=");
@@ -717,6 +802,15 @@ static void trace_s64(s64 value) {
     trace_s64(dstSizes[axis]);
     trace_literal("/");
     trace_s64(dstStrides[axis]);
+    trace_literal("\\n");
+  }
+  for (s64 slot = 0; slot < 3 + rank * 2; ++slot) {
+    trace_literal("TRACE memrefCopy src-raw slot=");
+    trace_s64(slot);
+    trace_literal(" value=");
+    trace_hex_u64(((const ulong *)srcArg->descriptor)[slot]);
+    trace_literal(" dst-raw=");
+    trace_hex_u64(((const ulong *)dstArg->descriptor)[slot]);
     trace_literal("\\n");
   }
 """
@@ -929,10 +1023,12 @@ static void install_fake_tls(void) {{
 
 __attribute__((used, noinline)) static void *malloc_impl(ulong size, ulong callerRa,
                                                           ulong *rewrittenRa,
-                                                          char *callerFrame) {{
+                                                          char *callerFrame,
+                                                          char *callerSp) {{
 {trace_malloc_block}
   void *buf = alloc_rw_buffer(size);
 {trace_malloc_result_block}
+{trace_malloc_caller_block}
   *rewrittenRa = 0;
 {malloc_return_rewrite_block}
   return buf;
@@ -946,6 +1042,7 @@ __attribute__((naked)) void *malloc(ulong size) {{
       "mv a1, ra\\n"
       "addi a2, sp, 8\\n"
       "mv a3, s0\\n"
+      "addi a4, sp, 32\\n"
       "call malloc_impl\\n"
       "ld t0, 8(sp)\\n"
       "beqz t0, 1f\\n"
@@ -1035,6 +1132,8 @@ void memrefCopy(s64 elemSize, struct unranked_memref_char *srcArg,
     repairDstStrides = 1;
   if (repairDstStrides) {{
     effectiveDstStrides = repairedDstStrides;
+    for (s64 axis = 0; axis < rank; ++axis)
+      dstStrides[axis] = repairedDstStrides[axis];
   }}
 {memref_trace_span_block}
 {memref_trace_repair_block}

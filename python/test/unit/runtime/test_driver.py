@@ -400,6 +400,39 @@ def test_no_zfh_guest_runner_uses_external_fp16_helpers():
     assert '".globl __truncsfhf2\\n"' not in src
 
 
+def test_explicit_guest_memref_copy_trace_reads_live_regs_and_rewrites_repaired_strides(monkeypatch):
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    monkeypatch.setenv("TRITON_QEMU_GUEST_TRACE", "1")
+
+    packed_metadata = {
+        "target_features": "+m,+a,+f,+d,+c,+v,+zvl512b",
+        "qemu_explicit_abi_args": [
+            {"kind": "visible_memref", "arg_index": 0, "name": "q"},
+            {"kind": "launch", "type": "u32"},
+            {"kind": "launch", "type": "u32"},
+            {"kind": "launch", "type": "u32"},
+        ],
+        "qemu_total_memref_args": 1,
+        "qemu_hidden_memref_args": 0,
+        "qemu_pointer_arg_order": [0],
+        "qemu_visible_tensor_args": 1,
+        "qemu_scalar_args": 0,
+        "qemu_trailing_launch_args": 3,
+        "qemu_launch_arg_layout": "explicit_hivm_grid_only",
+        "qemu_launcher_version": "explicit-hivm-abi-v4",
+    }
+
+    src = ascend_cpu_driver._generate_riscv_guest_src(
+        [("arg0", "*fp16")], "_fwd_kernel", packed_metadata
+    )
+
+    assert 'asm volatile("mv %0, ra" : "=r"(memrefCallerRa));' in src
+    assert 'asm volatile("mv %0, sp" : "=r"(memrefCallerSp));' in src
+    assert 'asm volatile("mv %0, s0" : "=r"(memrefCallerFp));' in src
+    assert "dstStrides[axis] = repairedDstStrides[axis];" in src
+
+
 def test_kernel_in_thread(device):
     # Test calling in a new thread sets a valid device context
     buf = torch.zeros((38016 * 1024, ), dtype=torch.float32, device=device)
