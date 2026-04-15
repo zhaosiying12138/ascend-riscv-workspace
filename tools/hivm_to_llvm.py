@@ -24,6 +24,12 @@ def main():
     parser.add_argument("--data-layout", default="", help="LLVM data layout")
     parser.add_argument("--target-cpu", default="", help="Target CPU metadata for downstream codegen")
     parser.add_argument("--target-features", default="", help="Target feature string metadata for downstream codegen")
+    parser.add_argument(
+        "--riscv-vectorize-width",
+        type=int,
+        default=0,
+        help="Optional fixed affine vector width override for the RISCV CPU runner pipeline",
+    )
     parser.add_argument("--target-abi", default="", help="Target ABI metadata for downstream codegen")
     parser.add_argument("--bishengir-opt", default="bishengir-opt", help="Path to bishengir-opt")
     parser.add_argument("--mlir-translate", default="mlir-translate", help="Path to mlir-translate")
@@ -44,6 +50,8 @@ def main():
         pipeline.append(f"target-cpu={args.target_cpu}")
     if args.target_features:
         pipeline.append(f"target-features={args.target_features}")
+    if args.riscv_vectorize_width > 0:
+        pipeline.append(f"riscv-vectorize-width={args.riscv_vectorize_width}")
     if args.target_abi:
         pipeline.append(f"target-abi={args.target_abi}")
     pipeline_arg = " ".join(pipeline)

@@ -80,6 +80,12 @@ struct CPURunnerPipelineOptions
       ::llvm::cl::desc("Target feature string attached to the final LLVM module."),
       ::llvm::cl::init("")};
 
+  PassOptions::Option<unsigned> riscvVectorizeWidth{
+      *this, "riscv-vectorize-width",
+      ::llvm::cl::desc(
+          "Optional fixed affine vector width override for the RISCV CPU runner pipeline."),
+      ::llvm::cl::init(0)};
+
   PassOptions::Option<std::string> targetABI{
       *this, "target-abi",
       ::llvm::cl::desc("Target ABI attached to the final LLVM module."),

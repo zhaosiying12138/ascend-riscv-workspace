@@ -49,6 +49,8 @@ bool isRiscvVectorTarget(const execution_engine::CPURunnerPipelineOptions &optio
 
 unsigned getRiscvVectorizeWidth(
     const execution_engine::CPURunnerPipelineOptions &options) {
+  if (options.riscvVectorizeWidth > 0)
+    return options.riscvVectorizeWidth;
   constexpr unsigned kFallbackZvlBits = 128;
   constexpr unsigned kTargetVectorizeBits = 128;
   unsigned zvlBits = kFallbackZvlBits;
