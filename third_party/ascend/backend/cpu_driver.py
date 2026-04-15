@@ -535,6 +535,113 @@ def _build_partition_execution_plan(signature_items, args, packed_metadata, grid
     }
 
 
+def _coerce_partition_non_negative_int(value, *, field_name: str, code: str, record_index: int, record):
+    try:
+        coerced = int(value)
+    except (TypeError, ValueError) as error:
+        _raise_partition_rejection(
+            code,
+            f"Partition field '{field_name}' must be an integer",
+            field=field_name,
+            record_index=record_index,
+            record=record,
+        )
+    if coerced < 0:
+        _raise_partition_rejection(
+            code,
+            f"Partition field '{field_name}' must be non-negative",
+            field=field_name,
+            record_index=record_index,
+            record=record,
+            value=coerced,
+        )
+    return coerced
+
+
+def _normalize_partition_dependencies(raw_dependencies):
+    if raw_dependencies in (None, ""):
+        return []
+    if not isinstance(raw_dependencies, list):
+        _raise_partition_rejection(
+            "invalid_partition_dependency_record",
+            "Partition dependencies must be a JSON array",
+            record=raw_dependencies,
+        )
+    dependencies = []
+    for record_index, record in enumerate(raw_dependencies):
+        if not isinstance(record, (list, tuple)) or len(record) != 2:
+            _raise_partition_rejection(
+                "invalid_partition_dependency_record",
+                "Partition dependency records must be 2-element integer pairs",
+                record_index=record_index,
+                record=record,
+            )
+        producer = _coerce_partition_non_negative_int(
+            record[0],
+            field_name="producer_partition",
+            code="invalid_partition_dependency_record",
+            record_index=record_index,
+            record=record,
+        )
+        consumer = _coerce_partition_non_negative_int(
+            record[1],
+            field_name="consumer_partition",
+            code="invalid_partition_dependency_record",
+            record_index=record_index,
+            record=record,
+        )
+        dependencies.append((producer, consumer))
+    return dependencies
+
+
+def _normalize_partition_linkages(raw_linkages):
+    if raw_linkages in (None, ""):
+        return []
+    if not isinstance(raw_linkages, list):
+        _raise_partition_rejection(
+            "invalid_partition_linkage_record",
+            "Partition linkages must be a JSON array",
+            record=raw_linkages,
+        )
+    required_fields = (
+        "producer_partition",
+        "consumer_partition",
+        "producer_arg_index",
+        "consumer_arg_index",
+    )
+    linkages = []
+    for record_index, record in enumerate(raw_linkages):
+        if not isinstance(record, dict):
+            _raise_partition_rejection(
+                "invalid_partition_linkage_record",
+                "Partition linkage records must be JSON objects",
+                record_index=record_index,
+                record=record,
+            )
+        missing_fields = [field for field in required_fields if field not in record]
+        if missing_fields:
+            _raise_partition_rejection(
+                "invalid_partition_linkage_record",
+                f"Partition linkage record is missing required fields: {missing_fields}",
+                record_index=record_index,
+                record=record,
+                missing_fields=missing_fields,
+            )
+        linkages.append(
+            {
+                field: _coerce_partition_non_negative_int(
+                    record[field],
+                    field_name=field,
+                    code="invalid_partition_linkage_record",
+                    record_index=record_index,
+                    record=record,
+                )
+                for field in required_fields
+            }
+        )
+    return linkages
+
+
 def _build_partition_waves(partition_count: int, dependencies):
     deps_by_consumer = {partition_id: set() for partition_id in range(partition_count)}
     users_by_producer = {partition_id: set() for partition_id in range(partition_count)}
@@ -576,7 +683,11 @@ def _build_partition_waves(partition_count: int, dependencies):
     return waves
 
 
-def _validate_partition_linkages(partition_args_by_id, linkages):
+def _validate_partition_linkages(partition_args_by_id, linkages, waves):
+    partition_to_wave = {}
+    for wave_index, wave in enumerate(waves):
+        for partition_id in wave:
+            partition_to_wave[int(partition_id)] = wave_index
     for linkage in linkages:
         producer_partition = int(linkage["producer_partition"])
         consumer_partition = int(linkage["consumer_partition"])
@@ -593,6 +704,18 @@ def _validate_partition_linkages(partition_args_by_id, linkages):
                 consumer_partition=consumer_partition,
                 linkage=linkage,
             )
+        if producer_partition == consumer_partition:
+            _raise_partition_rejection(
+                "self_partition_linkage",
+                "Partition linkage must connect distinct producer and consumer partitions",
+                linkage=linkage,
+            )
+        if producer_arg_index < 0 or consumer_arg_index < 0:
+            _raise_partition_rejection(
+                "invalid_partition_linkage_arg",
+                "Partition linkage argument indices must be non-negative",
+                linkage=linkage,
+            )
         if producer_arg_index >= len(partition_args_by_id[producer_partition]) or consumer_arg_index >= len(
             partition_args_by_id[consumer_partition]
         ):
@@ -600,6 +723,19 @@ def _validate_partition_linkages(partition_args_by_id, linkages):
                 "invalid_partition_linkage_arg",
                 "Partition linkage references an invalid argument index",
                 linkage=linkage,
+            )
+        producer_wave = partition_to_wave[producer_partition]
+        consumer_wave = partition_to_wave[consumer_partition]
+        if producer_wave >= consumer_wave:
+            _raise_partition_rejection(
+                "unordered_partition_linkage",
+                (
+                    "Partition linkage requires the producer wave to complete before "
+                    "the consumer wave"
+                ),
+                linkage=linkage,
+                producer_wave=producer_wave,
+                consumer_wave=consumer_wave,
             )
         producer_tensor = partition_args_by_id[producer_partition][producer_arg_index]
         consumer_tensor = partition_args_by_id[consumer_partition][consumer_arg_index]
@@ -3163,10 +3299,10 @@ def make_riscv_qemu_launcher(signature_items, kernel_name):
             elf_path = _compile_riscv_guest_elf(asm_src, signature_items, packed_metadata)
         partition_count = int(packed_metadata.get("qemu_partition_workers", 1))
         try:
-            dependencies = _parse_partition_json(
+            raw_dependencies = _parse_partition_json(
                 packed_metadata.get("qemu_partition_dependencies_json", ""), []
             )
-            linkages = _parse_partition_json(
+            raw_linkages = _parse_partition_json(
                 packed_metadata.get("qemu_partition_linkages_json", ""), []
             )
         except json.JSONDecodeError as error:
@@ -3186,10 +3322,15 @@ def make_riscv_qemu_launcher(signature_items, kernel_name):
             )
             return
 
+        dependencies = []
+        linkages = []
         try:
+            dependencies = _normalize_partition_dependencies(raw_dependencies)
+            linkages = _normalize_partition_linkages(raw_linkages)
             partition_args_by_id, partition_plan = _build_partition_execution_plan(
                 signature_items, args, packed_metadata, gridX, gridY, gridZ
             )
+            waves = _build_partition_waves(partition_count, dependencies)
             partition_plan["dependencies"] = dependencies
             partition_plan["linkages"] = linkages
             for worker in partition_plan["workers"]:
@@ -3205,7 +3346,7 @@ def make_riscv_qemu_launcher(signature_items, kernel_name):
                     if int(linkage["producer_partition"]) == partition_id
                     or int(linkage["consumer_partition"]) == partition_id
                 ]
-            _validate_partition_linkages(partition_args_by_id, linkages)
+            _validate_partition_linkages(partition_args_by_id, linkages, waves)
             _emit_runtime_artifact(
                 packed_metadata,
                 "partition_plan.json",
@@ -3213,7 +3354,7 @@ def make_riscv_qemu_launcher(signature_items, kernel_name):
                 binary=False,
             )
             completed_partitions = set()
-            for wave in _build_partition_waves(partition_count, dependencies):
+            for wave in waves:
                 _apply_partition_linkages(
                     partition_args_by_id, linkages, completed_partitions, wave
                 )

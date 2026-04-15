@@ -466,6 +466,247 @@ def test_partition_dependency_cycle_emits_rejection_artifact(monkeypatch, tmp_pa
     assert rejection["dependencies"] == [[0, 1], [1, 0]]
 
 
+def test_partition_ordered_linkage_copies_into_consumer_wave(monkeypatch, tmp_path):
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    signature_items = [
+        ("Q", "*fp16"),
+        ("K", "*fp16"),
+        ("V", "*fp16"),
+        ("Out", "*fp16"),
+        ("Lse", "*fp32"),
+        ("TMP", "*fp32"),
+        ("nheads", "i32"),
+    ]
+    packed_metadata = _make_partition_test_metadata(
+        tmp_path,
+        hash_value="orderedlinkhash",
+        dependencies=[[0, 1]],
+        linkages=[
+            {
+                "producer_partition": 0,
+                "consumer_partition": 1,
+                "producer_arg_index": 0,
+                "consumer_arg_index": 0,
+            }
+        ],
+    )
+
+    q, k, v, out, lse, tmp, nheads = _make_partition_test_inputs()
+    q[:, :, 0, :] = 1
+    q[:, :, 1, :] = 2
+    launch_calls = []
+
+    monkeypatch.setattr(ascend_cpu_driver, "_materialize_prebuilt_elf", lambda *_: "/tmp/fake.elf")
+
+    def fake_launch(elf_path, signature_items_arg, packed_metadata_arg, args, partition_id, grid_x, grid_y, grid_z):
+        launch_calls.append(
+            {
+                "partition_id": partition_id,
+                "q_sum": float(args[0].sum().item()),
+                "grid": (grid_x, grid_y, grid_z),
+            }
+        )
+
+    monkeypatch.setattr(ascend_cpu_driver, "_launch_single_riscv_partition", fake_launch)
+
+    launcher = ascend_cpu_driver.make_riscv_qemu_launcher(signature_items, "_fwd_kernel")
+    launcher(1, 2, 1, None, b"elf", packed_metadata, None, None, None, q, k, v, out, lse, tmp, nheads)
+
+    launches = sorted(launch_calls, key=lambda item: item["partition_id"])
+    assert launches[0]["q_sum"] == pytest.approx(8192.0)
+    assert launches[1]["q_sum"] == pytest.approx(8192.0)
+
+    partition_plan = json.loads((tmp_path / "orderedlinkhash" / "partition_plan.json").read_text())
+    assert partition_plan["dependencies"] == [[0, 1]]
+    assert partition_plan["linkages"] == [
+        {
+            "producer_partition": 0,
+            "consumer_partition": 1,
+            "producer_arg_index": 0,
+            "consumer_arg_index": 0,
+        }
+    ]
+    assert partition_plan["workers"][1]["dependencies"] == [0]
+
+
+def test_partition_same_wave_linkage_emits_rejection_artifact(monkeypatch, tmp_path):
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    signature_items = [
+        ("Q", "*fp16"),
+        ("K", "*fp16"),
+        ("V", "*fp16"),
+        ("Out", "*fp16"),
+        ("Lse", "*fp32"),
+        ("TMP", "*fp32"),
+        ("nheads", "i32"),
+    ]
+    packed_metadata = _make_partition_test_metadata(
+        tmp_path,
+        hash_value="samewavehash",
+        linkages=[
+            {
+                "producer_partition": 0,
+                "consumer_partition": 1,
+                "producer_arg_index": 0,
+                "consumer_arg_index": 0,
+            }
+        ],
+    )
+
+    monkeypatch.setattr(ascend_cpu_driver, "_materialize_prebuilt_elf", lambda *_: "/tmp/fake.elf")
+    monkeypatch.setattr(ascend_cpu_driver, "_launch_single_riscv_partition", lambda *args, **kwargs: None)
+
+    launcher = ascend_cpu_driver.make_riscv_qemu_launcher(signature_items, "_fwd_kernel")
+    with pytest.raises(RuntimeError, match="producer wave to complete before the consumer wave"):
+        launcher(1, 2, 1, None, b"elf", packed_metadata, None, None, None, *_make_partition_test_inputs())
+
+    rejection = json.loads((tmp_path / "samewavehash" / "partition_rejection.json").read_text())
+    assert rejection["code"] == "unordered_partition_linkage"
+
+
+def test_partition_reverse_wave_linkage_emits_rejection_artifact(monkeypatch, tmp_path):
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    signature_items = [
+        ("Q", "*fp16"),
+        ("K", "*fp16"),
+        ("V", "*fp16"),
+        ("Out", "*fp16"),
+        ("Lse", "*fp32"),
+        ("TMP", "*fp32"),
+        ("nheads", "i32"),
+    ]
+    packed_metadata = _make_partition_test_metadata(
+        tmp_path,
+        hash_value="reversewavehash",
+        dependencies=[[1, 0]],
+        linkages=[
+            {
+                "producer_partition": 0,
+                "consumer_partition": 1,
+                "producer_arg_index": 0,
+                "consumer_arg_index": 0,
+            }
+        ],
+    )
+
+    monkeypatch.setattr(ascend_cpu_driver, "_materialize_prebuilt_elf", lambda *_: "/tmp/fake.elf")
+    monkeypatch.setattr(ascend_cpu_driver, "_launch_single_riscv_partition", lambda *args, **kwargs: None)
+
+    launcher = ascend_cpu_driver.make_riscv_qemu_launcher(signature_items, "_fwd_kernel")
+    with pytest.raises(RuntimeError, match="producer wave to complete before the consumer wave"):
+        launcher(1, 2, 1, None, b"elf", packed_metadata, None, None, None, *_make_partition_test_inputs())
+
+    rejection = json.loads((tmp_path / "reversewavehash" / "partition_rejection.json").read_text())
+    assert rejection["code"] == "unordered_partition_linkage"
+
+
+def test_partition_negative_linkage_arg_emits_rejection_artifact(monkeypatch, tmp_path):
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    signature_items = [
+        ("Q", "*fp16"),
+        ("K", "*fp16"),
+        ("V", "*fp16"),
+        ("Out", "*fp16"),
+        ("Lse", "*fp32"),
+        ("TMP", "*fp32"),
+        ("nheads", "i32"),
+    ]
+    packed_metadata = _make_partition_test_metadata(
+        tmp_path,
+        hash_value="neglinkhash",
+        dependencies=[[0, 1]],
+        linkages=[
+            {
+                "producer_partition": 0,
+                "consumer_partition": 1,
+                "producer_arg_index": -2,
+                "consumer_arg_index": -2,
+            }
+        ],
+    )
+
+    monkeypatch.setattr(ascend_cpu_driver, "_materialize_prebuilt_elf", lambda *_: "/tmp/fake.elf")
+    monkeypatch.setattr(ascend_cpu_driver, "_launch_single_riscv_partition", lambda *args, **kwargs: None)
+
+    launcher = ascend_cpu_driver.make_riscv_qemu_launcher(signature_items, "_fwd_kernel")
+    with pytest.raises(RuntimeError, match="must be non-negative"):
+        launcher(1, 2, 1, None, b"elf", packed_metadata, None, None, None, *_make_partition_test_inputs())
+
+    rejection = json.loads((tmp_path / "neglinkhash" / "partition_rejection.json").read_text())
+    assert rejection["code"] == "invalid_partition_linkage_record"
+    assert rejection["details"]["field"] == "producer_arg_index"
+
+
+def test_partition_malformed_dependency_emits_rejection_artifact(monkeypatch, tmp_path):
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    signature_items = [
+        ("Q", "*fp16"),
+        ("K", "*fp16"),
+        ("V", "*fp16"),
+        ("Out", "*fp16"),
+        ("Lse", "*fp32"),
+        ("TMP", "*fp32"),
+        ("nheads", "i32"),
+    ]
+    packed_metadata = _make_partition_test_metadata(
+        tmp_path,
+        hash_value="malformeddephash",
+        dependencies=[[0]],
+    )
+
+    monkeypatch.setattr(ascend_cpu_driver, "_materialize_prebuilt_elf", lambda *_: "/tmp/fake.elf")
+    monkeypatch.setattr(ascend_cpu_driver, "_launch_single_riscv_partition", lambda *args, **kwargs: None)
+
+    launcher = ascend_cpu_driver.make_riscv_qemu_launcher(signature_items, "_fwd_kernel")
+    with pytest.raises(RuntimeError, match="2-element integer pairs"):
+        launcher(1, 2, 1, None, b"elf", packed_metadata, None, None, None, *_make_partition_test_inputs())
+
+    rejection = json.loads((tmp_path / "malformeddephash" / "partition_rejection.json").read_text())
+    assert rejection["code"] == "invalid_partition_dependency_record"
+
+
+def test_partition_malformed_linkage_emits_rejection_artifact(monkeypatch, tmp_path):
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    signature_items = [
+        ("Q", "*fp16"),
+        ("K", "*fp16"),
+        ("V", "*fp16"),
+        ("Out", "*fp16"),
+        ("Lse", "*fp32"),
+        ("TMP", "*fp32"),
+        ("nheads", "i32"),
+    ]
+    packed_metadata = _make_partition_test_metadata(
+        tmp_path,
+        hash_value="malformedlinkhash",
+        dependencies=[[0, 1]],
+        linkages=[
+            {
+                "consumer_partition": 1,
+                "producer_arg_index": 0,
+                "consumer_arg_index": 0,
+            }
+        ],
+    )
+
+    monkeypatch.setattr(ascend_cpu_driver, "_materialize_prebuilt_elf", lambda *_: "/tmp/fake.elf")
+    monkeypatch.setattr(ascend_cpu_driver, "_launch_single_riscv_partition", lambda *args, **kwargs: None)
+
+    launcher = ascend_cpu_driver.make_riscv_qemu_launcher(signature_items, "_fwd_kernel")
+    with pytest.raises(RuntimeError, match="missing required fields"):
+        launcher(1, 2, 1, None, b"elf", packed_metadata, None, None, None, *_make_partition_test_inputs())
+
+    rejection = json.loads((tmp_path / "malformedlinkhash" / "partition_rejection.json").read_text())
+    assert rejection["code"] == "invalid_partition_linkage_record"
+    assert rejection["details"]["missing_fields"] == ["producer_partition"]
+
+
 def test_llvm_path_falls_back_to_standalone_install(monkeypatch, tmp_path):
     from triton.backends.ascend import utils as ascend_utils
 
