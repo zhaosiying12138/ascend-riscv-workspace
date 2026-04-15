@@ -367,6 +367,8 @@ def test_riscv_guest_fp16_wrappers_use_register_moves():
     assert "fmv.w.x fa0, a0" in wrapper_src
     assert "fsw fa0" not in wrapper_src
     assert "flw fa0" not in wrapper_src
+    assert "lla t1, traceExpectNextHeadExtend" in wrapper_src
+    assert "call __triton_trace_next_head_extendhfsf2" in wrapper_src
 
 
 def test_no_zfh_guest_runner_uses_external_fp16_helpers():
@@ -387,7 +389,7 @@ def test_no_zfh_guest_runner_uses_external_fp16_helpers():
         "qemu_scalar_args": 0,
         "qemu_trailing_launch_args": 3,
         "qemu_launch_arg_layout": "explicit_hivm_grid_only",
-        "qemu_launcher_version": "explicit-hivm-abi-v4",
+        "qemu_launcher_version": "explicit-hivm-abi-v5",
     }
 
     src = ascend_cpu_driver._generate_riscv_guest_src(
@@ -420,7 +422,7 @@ def test_explicit_guest_memref_copy_trace_reads_live_regs_and_rewrites_repaired_
         "qemu_scalar_args": 0,
         "qemu_trailing_launch_args": 3,
         "qemu_launch_arg_layout": "explicit_hivm_grid_only",
-        "qemu_launcher_version": "explicit-hivm-abi-v4",
+        "qemu_launcher_version": "explicit-hivm-abi-v5",
     }
 
     src = ascend_cpu_driver._generate_riscv_guest_src(
@@ -433,6 +435,9 @@ def test_explicit_guest_memref_copy_trace_reads_live_regs_and_rewrites_repaired_
     assert "dstStrides[axis] = repairedDstStrides[axis];" in src
     assert 'trace_qword_window("TRACE dealloc-pre ptrs", (const ulong *)liveS4, 4);' in src
     assert 'trace_byte_window("TRACE dealloc-post flags-out", (const unsigned char *)liveS1, 4);' in src
+    assert 'traceExpectNextHeadExtend = 1;' in src
+    assert 'trace_literal("TRACE next-head-extend armed-by-malloc-ra=");' in src
+    assert 'trace_qword_window("TRACE next-head-extend frame", (const ulong *)(liveFp - 0x150), 16);' in src
     assert "ulong mapSize = size == 0 ? 1 : size;" in src
 
 

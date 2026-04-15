@@ -592,6 +592,19 @@ def _generate_riscv_explicit_hivm_guest_src(signature_items, kernel_name: str, p
     trace_malloc_caller_block = ""
     trace_malloc_rewrite_block = ""
     trace_dealloc_handoff_block = ""
+    trace_next_head_extend_block = """int traceExpectNextHeadExtend = 0;
+
+__attribute__((used, noinline)) void __triton_trace_next_head_extendhfsf2(
+    ulong callerRa, ulong liveFp, ulong liveS11, ulong liveS2, ulong liveS6, ulong liveS7, ulong liveT0) {
+  (void)callerRa;
+  (void)liveFp;
+  (void)liveS11;
+  (void)liveS2;
+  (void)liveS6;
+  (void)liveS7;
+  (void)liveT0;
+}
+"""
     memref_trace_block = ""
     memref_trace_ptr_block = ""
     memref_trace_first_copy_block = ""
@@ -829,6 +842,10 @@ static void trace_byte_window(const char *label, const unsigned char *base, s64 
       trace_hex_u64(liveS1);
       trace_literal("\\n");
     }
+    traceExpectNextHeadExtend = 1;
+    traceNextHeadMallocCallerRa = callerRa;
+    traceNextHeadMallocCallerFp = (ulong)callerFrame;
+    traceNextHeadMallocCallerSp = (ulong)callerSp;
   }
   if (size == 32ul && traceDeallocClusterStep == 0) {
     traceDeallocClusterStep = 1;
@@ -897,6 +914,95 @@ static void trace_byte_window(const char *label, const unsigned char *base, s64 
       trace_literal("\\n");
     }
   }
+"""
+        trace_next_head_extend_block = """int traceExpectNextHeadExtend = 0;
+static ulong traceNextHeadMallocCallerRa = 0;
+static ulong traceNextHeadMallocCallerFp = 0;
+static ulong traceNextHeadMallocCallerSp = 0;
+
+__attribute__((used, noinline)) void __triton_trace_next_head_extendhfsf2(
+    ulong callerRa, ulong liveFp, ulong liveS11, ulong liveS2, ulong liveS6, ulong liveS7, ulong liveT0) {
+  char *allocBase = (char *)0;
+  ulong allocSize = 0;
+  ulong allocOffset = 0;
+  ulong frameMinus150 = 0;
+  ulong frameMinus108 = 0;
+  ulong frameMinusF8 = 0;
+  ulong frameMinusF0 = 0;
+  ulong frameMinusE0 = 0;
+  if (!traceExpectNextHeadExtend)
+    return;
+  traceExpectNextHeadExtend = 0;
+  trace_literal("TRACE next-head-extend armed-by-malloc-ra=");
+  trace_hex_u64(traceNextHeadMallocCallerRa);
+  trace_literal(" armed-fp=");
+  trace_hex_u64(traceNextHeadMallocCallerFp);
+  trace_literal(" armed-sp=");
+  trace_hex_u64(traceNextHeadMallocCallerSp);
+  trace_literal(" caller-ra=");
+  trace_hex_u64(callerRa);
+  trace_literal(" live-fp=");
+  trace_hex_u64(liveFp);
+  trace_literal(" s11=");
+  trace_hex_u64(liveS11);
+  trace_literal(" s2=");
+  trace_hex_u64(liveS2);
+  trace_literal(" s6=");
+  trace_hex_u64(liveS6);
+  trace_literal(" s7=");
+  trace_hex_u64(liveS7);
+  trace_literal(" t0=");
+  trace_hex_u64(liveT0);
+  trace_literal("\\n");
+  if (liveFp == 0) {
+    trace_literal("TRACE next-head-extend missing-fp\\n");
+    return;
+  }
+  frameMinus150 = *(const ulong *)(liveFp - 0x150);
+  frameMinus108 = *(const ulong *)(liveFp - 0x108);
+  frameMinusF8 = *(const ulong *)(liveFp - 0xf8);
+  frameMinusF0 = *(const ulong *)(liveFp - 0xf0);
+  frameMinusE0 = *(const ulong *)(liveFp - 0xe0);
+  trace_literal("TRACE next-head-extend slots -0x150=");
+  trace_hex_u64(frameMinus150);
+  trace_literal(" -0x108=");
+  trace_hex_u64(frameMinus108);
+  trace_literal(" -0xf8=");
+  trace_hex_u64(frameMinusF8);
+  trace_literal(" -0xf0=");
+  trace_hex_u64(frameMinusF0);
+  trace_literal(" -0xe0=");
+  trace_hex_u64(frameMinusE0);
+  trace_literal("\\n");
+  trace_qword_window("TRACE next-head-extend frame", (const ulong *)(liveFp - 0x150), 16);
+  trace_byte_window("TRACE next-head-extend scratch", (const unsigned char *)(liveFp - 0xc8), 16);
+  if (frameMinus150 != 0 && lookup_allocation((void *)frameMinus150, &allocBase, &allocSize, &allocOffset)) {
+    trace_literal("TRACE next-head-extend malloc-buf base=");
+    trace_hex_u64((ulong)allocBase);
+    trace_literal(" size=");
+    trace_u64(allocSize);
+    trace_literal(" offset=");
+    trace_u64(allocOffset);
+    trace_literal("\\n");
+  } else {
+    trace_literal("TRACE next-head-extend malloc-buf-untracked=");
+    trace_hex_u64(frameMinus150);
+    trace_literal("\\n");
+  }
+  if (liveS11 != 0 && lookup_allocation((void *)liveS11, &allocBase, &allocSize, &allocOffset)) {
+    trace_literal("TRACE next-head-extend aligned-buf base=");
+    trace_hex_u64((ulong)allocBase);
+    trace_literal(" size=");
+    trace_u64(allocSize);
+    trace_literal(" offset=");
+    trace_u64(allocOffset);
+    trace_literal("\\n");
+  } else {
+    trace_literal("TRACE next-head-extend aligned-buf-untracked=");
+    trace_hex_u64(liveS11);
+    trace_literal("\\n");
+  }
+}
 """
         memref_trace_block = """  ulong memrefCallerRa = 0;
   ulong memrefCallerSp = 0;
@@ -1153,6 +1259,8 @@ static void *alloc_rw_buffer(ulong size) {{
   register_allocation(buf, mapSize);
   return buf;
 }}
+
+{trace_next_head_extend_block}
 
 static void install_fake_tls(void) {{
   void *tlsBuf = alloc_rw_buffer(262144);
