@@ -31,6 +31,8 @@ SCALAR_HELPER_RE = re.compile(
     r"vfmv\.f\.s|vfmv\.s\.f|vfmv\.v\.f"
     r")\b"
 )
+VECTOR_STORE_RE = re.compile(r"\bvse\d+\.v\b")
+VECTOR_REG_RE = re.compile(r"\bv\d+\b")
 REDUCTION_EVENT_GAP = 10
 SLIDE_CLUSTER_MIN_MATCHES = 3
 POST_SUPPORT_SCALARIZE_RADIUS = 32
@@ -81,6 +83,26 @@ def collect_matches(lines: list[str], pattern: re.Pattern[str], start_line: int 
     return matches
 
 
+def parse_instruction(text: str) -> dict | None:
+    code = text.split("#", 1)[0].strip()
+    if not code or code.endswith(":"):
+        return None
+    parts = code.split(None, 1)
+    opcode = parts[0]
+    operands_text = parts[1] if len(parts) > 1 else ""
+    operands = [operand.strip() for operand in operands_text.split(",") if operand.strip()]
+    dest = operands[0] if operands and VECTOR_REG_RE.fullmatch(operands[0]) else ""
+    vector_regs = VECTOR_REG_RE.findall(operands_text)
+    src_regs = vector_regs[1:] if dest else vector_regs
+    return {
+        "opcode": opcode,
+        "operands": operands,
+        "dest": dest,
+        "src_regs": src_regs,
+        "vector_regs": vector_regs,
+    }
+
+
 def cluster_event_matches(event_matches: list[dict]) -> list[list[dict]]:
     if not event_matches:
         return []
@@ -91,6 +113,20 @@ def cluster_event_matches(event_matches: list[dict]) -> list[list[dict]]:
         else:
             clusters.append([match])
     return clusters
+
+
+def collect_instructions(
+    lines: list[str], base_start_line: int, start_line: int, end_line: int
+) -> list[dict]:
+    instructions = []
+    for absolute_line in range(start_line, end_line + 1):
+        parsed = parse_instruction(lines[absolute_line - base_start_line])
+        if not parsed:
+            continue
+        instructions.append(
+            {"line": absolute_line, "text": lines[absolute_line - base_start_line].strip(), **parsed}
+        )
+    return instructions
 
 
 def classify_reduction_matches(lines: list[str], start_line: int) -> tuple[list[dict], list[dict]]:
@@ -115,6 +151,36 @@ def classify_reduction_matches(lines: list[str], start_line: int) -> tuple[list[
         cluster_start_line = cluster[0]["line"]
         cluster_end_line = cluster[-1]["line"]
         last_support_line = cluster_supports[-1]["line"] if cluster_supports else cluster_end_line
+        context_end_line = min(last_support_line + POST_SUPPORT_SCALARIZE_RADIUS, start_line + len(lines) - 1)
+        context_instructions = collect_instructions(lines, start_line, cluster_start_line, context_end_line)
+        downward_defs = {}
+        for instruction in context_instructions:
+            if not DOWNWARD_SLIDE_RE.search(instruction["opcode"]):
+                continue
+            if instruction["dest"]:
+                downward_defs.setdefault(instruction["dest"], []).append(instruction)
+        reduction_links = []
+        for instruction in context_instructions:
+            if not ACCUMULATION_RE.search(instruction["opcode"]):
+                continue
+            consumed = []
+            for source_reg in instruction["src_regs"]:
+                defs = [
+                    match["line"]
+                    for match in downward_defs.get(source_reg, [])
+                    if match["line"] < instruction["line"]
+                ]
+                if defs:
+                    consumed.append({"reg": source_reg, "slide_lines": defs})
+            if consumed:
+                reduction_links.append(
+                    {
+                        "line": instruction["line"],
+                        "text": instruction["text"],
+                        "consumed_slide_values": consumed,
+                    }
+                )
+        first_reduction_link_line = reduction_links[0]["line"] if reduction_links else last_support_line
         helper_local_start = max(0, last_support_line - start_line + 1)
         helper_local_end = min(len(lines), helper_local_start + POST_SUPPORT_SCALARIZE_RADIUS)
         helper_hits = collect_matches(
@@ -122,6 +188,14 @@ def classify_reduction_matches(lines: list[str], start_line: int) -> tuple[list[
             SCALAR_HELPER_RE,
             last_support_line + 1,
         )
+        post_reduction_instructions = [
+            instruction for instruction in context_instructions if instruction["line"] > first_reduction_link_line
+        ]
+        vector_store_hits = [
+            {"line": instruction["line"], "text": instruction["text"], "stored_reg": instruction["dest"]}
+            for instruction in post_reduction_instructions
+            if VECTOR_STORE_RE.search(instruction["opcode"]) and instruction["dest"]
+        ]
         candidate = {
             "kind": "slide-cluster",
             "line": cluster_start_line,
@@ -129,10 +203,12 @@ def classify_reduction_matches(lines: list[str], start_line: int) -> tuple[list[
             "slide_matches": cluster_slides,
             "support_matches": cluster_supports[:8],
             "accumulation_matches": accumulation_hits[:8],
+            "reduction_links": reduction_links[:8],
             "post_support_scalarization": helper_hits[:8],
+            "post_reduction_vector_stores": vector_store_hits[:8],
             "downward_slide_count": len(downward_slides),
             "context_start_line": cluster_start_line,
-            "context_end_line": min(last_support_line + POST_SUPPORT_SCALARIZE_RADIUS, start_line + len(lines) - 1),
+            "context_end_line": context_end_line,
         }
         if not cluster_supports:
             candidate["reason"] = "missing nearby vector support ops for slide candidate"
@@ -146,8 +222,16 @@ def classify_reduction_matches(lines: list[str], start_line: int) -> tuple[list[
             candidate["reason"] = "candidate lacks vector add/max-style accumulation after slide tree"
             rejected.append(candidate)
             continue
+        if not reduction_links:
+            candidate["reason"] = "candidate never feeds a downward-slid value into a later accumulation op"
+            rejected.append(candidate)
+            continue
         if helper_hits:
             candidate["reason"] = "candidate scalarizes immediately after the last vector support op"
+            rejected.append(candidate)
+            continue
+        if len({hit["stored_reg"] for hit in vector_store_hits}) > 1:
+            candidate["reason"] = "candidate fans reduced lanes back out through multiple vector stores"
             rejected.append(candidate)
             continue
         accepted.append(candidate)
