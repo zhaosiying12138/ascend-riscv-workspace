@@ -396,7 +396,7 @@ def _record_riscv_explicit_hivm_launcher_abi(ttadapter: str, hivm: str, metadata
     )
     metadata["qemu_trailing_launch_args"] = launch_arg_count
     metadata["qemu_launch_arg_layout"] = "explicit_hivm_grid_only"
-    metadata["qemu_launcher_version"] = "explicit-hivm-abi-v2"
+    metadata["qemu_launcher_version"] = "explicit-hivm-abi-v3"
 
 
 def make_ttir(mod, metadata, opt):
@@ -779,6 +779,7 @@ def cpuasm_to_cpuelf(cpuasm: str, metadata, opt):
     from triton.backends.ascend.cpu_driver import (
         _generate_riscv_guest_src,
         _get_clang_riscv_args,
+        _get_riscv_guest_helper_sources,
         _get_riscv_guest_link_args,
     )
 
@@ -813,11 +814,13 @@ def cpuasm_to_cpuelf(cpuasm: str, metadata, opt):
             signature_items, metadata["kernel_name"], packed_metadata
         )
         guest_src_path.write_text(guest_src)
+        helper_sources = _get_riscv_guest_helper_sources(packed_metadata)
         clang_cmd = [
             _get_llvm_path("bin", "clang"),
             *_get_clang_riscv_args(packed_metadata),
             str(guest_src_path),
             str(asm_src_path),
+            *[str(helper_path) for helper_path in helper_sources],
             *_get_riscv_guest_link_args(packed_metadata),
             "-o",
             str(elf_path),
@@ -825,6 +828,10 @@ def cpuasm_to_cpuelf(cpuasm: str, metadata, opt):
         subprocess.check_call(clang_cmd)
         elf_bytes = elf_path.read_bytes()
         _emit_artifact(metadata, opt, "kernel.elf", elf_bytes)
+        if opt.debug:
+            dump_manager = get_dump_manager(metadata["hash"])
+            for helper_path in helper_sources:
+                dump_manager.put(helper_path.read_text(), helper_path.name, binary=False)
         objdump_path = _get_llvm_path("bin", "llvm-objdump")
         if os.path.exists(objdump_path):
             disasm = subprocess.check_output([objdump_path, "-d", str(elf_path)], text=True)

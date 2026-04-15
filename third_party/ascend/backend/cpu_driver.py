@@ -161,6 +161,17 @@ _GUEST_MALLOC_RETURN_REWRITE_RULES = (
 )
 
 
+def _get_riscv_guest_helper_sources(packed_metadata):
+    if _riscv_guest_has_zfh(packed_metadata):
+        return []
+    backend_dir = Path(__file__).resolve().parent
+    return [
+        backend_dir / "riscv_guest_extendhfsf2_bits.c",
+        backend_dir / "riscv_guest_truncsfhf2_bits.c",
+        backend_dir / "riscv_guest_fp16_wrappers.S",
+    ]
+
+
 def _guest_malloc_return_site_rewrite(size, caller_ra):
     size = int(size)
     caller_ra = int(caller_ra)
@@ -751,97 +762,9 @@ static void trace_s64(s64 value) {
   }
 """
 
+    # No-zfh guests link standalone helper sources instead of embedding wrappers
+    # into guest_runner.c, which keeps compiler-side and runtime-side linkage aligned.
     soft_fp_half_helpers = ""
-    if not _riscv_guest_has_zfh(packed_metadata):
-        soft_fp_half_helpers = """typedef unsigned int u32;
-typedef int s32;
-
-static u32 round_shift_right(u32 value, unsigned shift) {
-  if (shift == 0)
-    return value;
-  u32 result = value >> shift;
-  u32 remainder = value & ((1u << shift) - 1u);
-  u32 halfway = 1u << (shift - 1u);
-  if (remainder > halfway || (remainder == halfway && (result & 1u)))
-    result += 1u;
-  return result;
-}
-
-u32 __extendhfsf2_bits_entry(u32 hbits) {
-  u32 sign = (hbits & 0x8000u) << 16;
-  u32 exp = (hbits >> 10) & 0x1fu;
-  u32 frac = hbits & 0x03ffu;
-  if (exp == 0) {
-    if (frac == 0)
-      return sign;
-    exp = 1;
-    while ((frac & 0x0400u) == 0) {
-      frac <<= 1;
-      exp -= 1;
-    }
-    frac &= 0x03ffu;
-    return sign | ((exp + (127u - 15u)) << 23) | (frac << 13);
-  }
-  if (exp == 0x1fu)
-    return sign | 0x7f800000u | (frac << 13);
-  return sign | ((exp + (127u - 15u)) << 23) | (frac << 13);
-}
-
-u32 __truncsfhf2_bits_entry(u32 fbits) {
-  u32 sign = (fbits >> 16) & 0x8000u;
-  u32 exp = (fbits >> 23) & 0xffu;
-  u32 frac = fbits & 0x7fffffu;
-  if (exp == 0xffu) {
-    if (frac == 0)
-      return sign | 0x7c00u;
-    u32 payload = frac >> 13;
-    if (payload == 0)
-      payload = 1;
-    return sign | 0x7c00u | payload;
-  }
-  s32 half_exp = (s32)exp - 127 + 15;
-  if (half_exp >= 31)
-    return sign | 0x7c00u;
-  if (half_exp <= 0) {
-    if (half_exp < -10)
-      return sign;
-    u32 mant = frac | 0x800000u;
-    u32 rounded = round_shift_right(mant, (unsigned)(14 - half_exp));
-    return sign | rounded;
-  }
-  u32 rounded = round_shift_right(frac, 13);
-  if (rounded == 0x400u) {
-    half_exp += 1;
-    rounded = 0;
-    if (half_exp >= 31)
-      return sign | 0x7c00u;
-  }
-  return sign | ((u32)half_exp << 10) | (rounded & 0x03ffu);
-}
-
-__asm__(
-".globl __extendhfsf2\\n"
-"__extendhfsf2:\\n"
-"  addi sp, sp, -16\\n"
-"  sd ra, 8(sp)\\n"
-"  fmv.x.w a0, fa0\\n"
-"  call __extendhfsf2_bits_entry\\n"
-"  fmv.w.x fa0, a0\\n"
-"  ld ra, 8(sp)\\n"
-"  addi sp, sp, 16\\n"
-"  ret\\n"
-".globl __truncsfhf2\\n"
-"__truncsfhf2:\\n"
-"  addi sp, sp, -16\\n"
-"  sd ra, 8(sp)\\n"
-"  fmv.x.w a0, fa0\\n"
-"  call __truncsfhf2_bits_entry\\n"
-"  fmv.w.x fa0, a0\\n"
-"  ld ra, 8(sp)\\n"
-"  addi sp, sp, 16\\n"
-"  ret\\n"
-);
-"""
 
     malloc_return_rewrite_block = ""
     for rule in _GUEST_MALLOC_RETURN_REWRITE_RULES:
@@ -2123,12 +2046,18 @@ def _compile_riscv_guest_elf(asm_src: str, signature_items, packed_metadata):
     cache = get_cache_manager(packed_metadata["hash"])
     launcher_version = packed_metadata.get("qemu_launcher_version", "legacy")
     guest_src = _generate_riscv_guest_src(signature_items, kernel_name, packed_metadata)
+    helper_sources = _get_riscv_guest_helper_sources(packed_metadata)
     cache_digest = hashlib.sha256()
     cache_digest.update(launcher_version.encode("utf-8"))
     cache_digest.update(b"\0")
     cache_digest.update(guest_src.encode("utf-8"))
     cache_digest.update(b"\0")
     cache_digest.update(asm_src.encode("utf-8"))
+    for helper_path in helper_sources:
+        cache_digest.update(b"\0")
+        cache_digest.update(helper_path.name.encode("utf-8"))
+        cache_digest.update(b"\0")
+        cache_digest.update(helper_path.read_bytes())
     filename = (
         f"{kernel_name}_riscv64_qemu_{launcher_version}_"
         f"{cache_digest.hexdigest()[:16]}.elf"
@@ -2144,17 +2073,21 @@ def _compile_riscv_guest_elf(asm_src: str, signature_items, packed_metadata):
         elf_path = tmpdir / "kernel.elf"
         asm_src_path.write_text(asm_src)
         guest_src_path.write_text(guest_src)
+        helper_src_paths = [str(helper_path) for helper_path in helper_sources]
 
         if packed_metadata.get("debug"):
             dump_manager = get_dump_manager(packed_metadata["hash"])
             dump_manager.put(guest_src, "kernel_riscv_guest_runner.c", binary=False)
             dump_manager.put(asm_src, "kernel_riscv_guest_kernel.s", binary=False)
+            for helper_path in helper_sources:
+                dump_manager.put(helper_path.read_text(), helper_path.name, binary=False)
 
         clang_cmd = [
             _get_llvm_path("bin", "clang"),
             *_get_clang_riscv_args(packed_metadata),
             str(guest_src_path),
             str(asm_src_path),
+            *helper_src_paths,
             *_get_riscv_guest_link_args(packed_metadata),
             "-o",
             str(elf_path),

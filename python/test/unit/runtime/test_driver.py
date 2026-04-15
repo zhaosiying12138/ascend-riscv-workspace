@@ -220,6 +220,9 @@ def test_hivm_handoff_forwards_riscv_target_options(monkeypatch, tmp_path):
         recorded["cmd"][recorded["cmd"].index("--target-features") + 1]
         == "+m,+a,+f,+d,+c,+v,+zfh,+zvl128b"
     )
+    assert "--target-abi" in recorded["cmd"]
+    assert recorded["cmd"][recorded["cmd"].index("--target-abi") + 1] == "lp64d"
+    assert 'target_cpu = "generic-rv64"' in llvm_mlir
 
 
 def test_bishengir_opt_prefers_pinned_workspace_build(monkeypatch, tmp_path):
@@ -337,9 +340,52 @@ def test_llvm_path_falls_back_to_standalone_install(monkeypatch, tmp_path):
     monkeypatch.delenv("LLVM_ROOT", raising=False)
 
     assert ascend_utils._get_llvm_path("bin", "clang") == str(clang_tool)
-    assert "--target-abi" in recorded["cmd"]
-    assert recorded["cmd"][recorded["cmd"].index("--target-abi") + 1] == "lp64d"
-    assert 'target_cpu = "generic-rv64"' in llvm_mlir
+
+
+def test_riscv_guest_helper_sources_gate_on_zfh():
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    no_zfh = {"target_features": "+m,+a,+f,+d,+c,+v,+zvl512b"}
+    helpers = ascend_cpu_driver._get_riscv_guest_helper_sources(no_zfh)
+    assert [p.name for p in helpers] == [
+        "riscv_guest_extendhfsf2_bits.c",
+        "riscv_guest_truncsfhf2_bits.c",
+        "riscv_guest_fp16_wrappers.S",
+    ]
+
+    with_zfh = {"target_features": "+m,+a,+f,+d,+c,+v,+zfh,+zvl512b"}
+    assert ascend_cpu_driver._get_riscv_guest_helper_sources(with_zfh) == []
+
+
+def test_no_zfh_guest_runner_uses_external_fp16_helpers():
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    packed_metadata = {
+        "target_features": "+m,+a,+f,+d,+c,+v,+zvl512b",
+        "qemu_explicit_abi_args": [
+            {"kind": "visible_memref", "arg_index": 0, "name": "q"},
+            {"kind": "launch", "type": "u32"},
+            {"kind": "launch", "type": "u32"},
+            {"kind": "launch", "type": "u32"},
+        ],
+        "qemu_total_memref_args": 1,
+        "qemu_hidden_memref_args": 0,
+        "qemu_pointer_arg_order": [0],
+        "qemu_visible_tensor_args": 1,
+        "qemu_scalar_args": 0,
+        "qemu_trailing_launch_args": 3,
+        "qemu_launch_arg_layout": "explicit_hivm_grid_only",
+        "qemu_launcher_version": "explicit-hivm-abi-v3",
+    }
+
+    src = ascend_cpu_driver._generate_riscv_guest_src(
+        [("arg0", "*fp16")], "_fwd_kernel", packed_metadata
+    )
+
+    assert "__extendhfsf2_bits_entry" not in src
+    assert "__truncsfhf2_bits_entry" not in src
+    assert '".globl __extendhfsf2\\n"' not in src
+    assert '".globl __truncsfhf2\\n"' not in src
 
 
 def test_kernel_in_thread(device):
