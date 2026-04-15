@@ -591,6 +591,7 @@ def _generate_riscv_explicit_hivm_guest_src(signature_items, kernel_name: str, p
     trace_malloc_result_block = ""
     trace_malloc_caller_block = ""
     trace_malloc_rewrite_block = ""
+    trace_dealloc_handoff_block = ""
     memref_trace_block = ""
     memref_trace_ptr_block = ""
     memref_trace_first_copy_block = ""
@@ -690,6 +691,23 @@ static void trace_qword_window(const char *label, const ulong *base, s64 wordCou
     trace_literal("\\n");
   }
 }
+
+static void trace_byte_window(const char *label, const unsigned char *base, s64 byteCount) {
+  trace_literal(label);
+  trace_literal(" base=");
+  trace_hex_u64((ulong)base);
+  trace_literal("\\n");
+  for (s64 index = 0; index < byteCount; ++index) {
+    trace_literal(label);
+    trace_literal(" byte=");
+    trace_s64(index);
+    trace_literal(" addr=");
+    trace_hex_u64((ulong)(base + index));
+    trace_literal(" value=");
+    trace_u64((ulong)base[index]);
+    trace_literal("\\n");
+  }
+}
 """
         trace_after_argc = """  trace_literal("TRACE argc=");
   trace_u64(argc);
@@ -756,6 +774,129 @@ static void trace_qword_window(const char *label, const ulong *base, s64 wordCou
     trace_literal(" resume=");
     trace_u64(*rewrittenRa);
     trace_literal("\\n");
+"""
+        trace_dealloc_handoff_block = """  static ulong traceDeallocClusterStep = 0;
+  static int traceExpectDeallocPost = 0;
+  ulong liveS1 = 0;
+  ulong liveS3 = 0;
+  ulong liveS4 = 0;
+  ulong liveS6 = 0;
+  ulong liveS7 = 0;
+  asm volatile("mv %0, s1" : "=r"(liveS1));
+  asm volatile("mv %0, s3" : "=r"(liveS3));
+  asm volatile("mv %0, s4" : "=r"(liveS4));
+  asm volatile("mv %0, s6" : "=r"(liveS6));
+  asm volatile("mv %0, s7" : "=r"(liveS7));
+  if (traceExpectDeallocPost && size == 65600ul) {
+    char *liveBase = (char *)0;
+    ulong liveSize = 0;
+    ulong liveOffset = 0;
+    traceExpectDeallocPost = 0;
+    trace_literal("TRACE dealloc-post caller-ra=");
+    trace_hex_u64(callerRa);
+    trace_literal(" s1=");
+    trace_hex_u64(liveS1);
+    trace_literal(" s3=");
+    trace_hex_u64(liveS3);
+    trace_literal(" s4=");
+    trace_hex_u64(liveS4);
+    trace_literal(" s6=");
+    trace_hex_u64(liveS6);
+    trace_literal(" s7=");
+    trace_hex_u64(liveS7);
+    trace_literal("\\n");
+    if (liveS4 != 0 && lookup_allocation((void *)liveS4, &liveBase, &liveSize, &liveOffset) &&
+        liveOffset + 4ul * sizeof(ulong) <= liveSize)
+      trace_qword_window("TRACE dealloc-post ptrs", (const ulong *)liveS4, 4);
+    else {
+      trace_literal("TRACE dealloc-post ptrs-untracked=");
+      trace_hex_u64(liveS4);
+      trace_literal("\\n");
+    }
+    if (liveS6 != 0 && lookup_allocation((void *)liveS6, &liveBase, &liveSize, &liveOffset) &&
+        liveOffset + 4ul <= liveSize)
+      trace_byte_window("TRACE dealloc-post flags-in", (const unsigned char *)liveS6, 4);
+    else {
+      trace_literal("TRACE dealloc-post flags-in-untracked=");
+      trace_hex_u64(liveS6);
+      trace_literal("\\n");
+    }
+    if (liveS1 != 0 && lookup_allocation((void *)liveS1, &liveBase, &liveSize, &liveOffset) &&
+        liveOffset + 4ul <= liveSize)
+      trace_byte_window("TRACE dealloc-post flags-out", (const unsigned char *)liveS1, 4);
+    else {
+      trace_literal("TRACE dealloc-post flags-out-untracked=");
+      trace_hex_u64(liveS1);
+      trace_literal("\\n");
+    }
+  }
+  if (size == 32ul && traceDeallocClusterStep == 0) {
+    traceDeallocClusterStep = 1;
+  } else if (size == 4ul && (traceDeallocClusterStep == 1 || traceDeallocClusterStep == 3)) {
+    traceDeallocClusterStep += 1;
+  } else if (size == 0ul && (traceDeallocClusterStep == 2 || traceDeallocClusterStep == 4)) {
+    traceDeallocClusterStep += 1;
+  } else if (size == 32ul) {
+    traceDeallocClusterStep = 1;
+  } else {
+    traceDeallocClusterStep = 0;
+    traceExpectDeallocPost = 0;
+  }
+  if (traceDeallocClusterStep == 5) {
+    char *liveBase = (char *)0;
+    ulong liveSize = 0;
+    ulong liveOffset = 0;
+    traceDeallocClusterStep = 0;
+    traceExpectDeallocPost = 1;
+    trace_literal("TRACE dealloc-pre caller-ra=");
+    trace_hex_u64(callerRa);
+    trace_literal(" s1=");
+    trace_hex_u64(liveS1);
+    trace_literal(" s3=");
+    trace_hex_u64(liveS3);
+    trace_literal(" s4=");
+    trace_hex_u64(liveS4);
+    trace_literal(" s6=");
+    trace_hex_u64(liveS6);
+    trace_literal(" s7=");
+    trace_hex_u64(liveS7);
+    trace_literal("\\n");
+    trace_literal("TRACE dealloc-pre s1=");
+    trace_hex_u64(liveS1);
+    trace_literal(" s3=");
+    trace_hex_u64(liveS3);
+    trace_literal(" s4=");
+    trace_hex_u64(liveS4);
+    trace_literal(" s6=");
+    trace_hex_u64(liveS6);
+    trace_literal(" s7=");
+    trace_hex_u64(liveS7);
+    trace_literal("\\n");
+    if (liveS4 != 0 && lookup_allocation((void *)liveS4, &liveBase, &liveSize, &liveOffset) &&
+        liveOffset + 4ul * sizeof(ulong) <= liveSize)
+      trace_qword_window("TRACE dealloc-pre ptrs", (const ulong *)liveS4, 4);
+    else {
+      trace_literal("TRACE dealloc-pre ptrs-untracked=");
+      trace_hex_u64(liveS4);
+      trace_literal("\\n");
+    }
+    if (liveS6 != 0 && lookup_allocation((void *)liveS6, &liveBase, &liveSize, &liveOffset) &&
+        liveOffset + 4ul <= liveSize)
+      trace_byte_window("TRACE dealloc-pre flags-in", (const unsigned char *)liveS6, 4);
+    else {
+      trace_literal("TRACE dealloc-pre flags-in-untracked=");
+      trace_hex_u64(liveS6);
+      trace_literal("\\n");
+    }
+    if (liveS1 != 0 && lookup_allocation((void *)liveS1, &liveBase, &liveSize, &liveOffset) &&
+        liveOffset + 4ul <= liveSize)
+      trace_byte_window("TRACE dealloc-pre flags-out", (const unsigned char *)liveS1, 4);
+    else {
+      trace_literal("TRACE dealloc-pre flags-out-untracked=");
+      trace_hex_u64(liveS1);
+      trace_literal("\\n");
+    }
+  }
 """
         memref_trace_block = """  ulong memrefCallerRa = 0;
   ulong memrefCallerSp = 0;
@@ -1007,10 +1148,9 @@ static int compute_required_span_bytes(s64 rank, const s64 *sizes, const s64 *st
 }}
 
 static void *alloc_rw_buffer(ulong size) {{
-  if (size == 0)
-    return (void *)0;
-  void *buf = sys_mmap((void *)0, size, 0x1 | 0x2, 0x02 | 0x20, -1, 0);
-  register_allocation(buf, size);
+  ulong mapSize = size == 0 ? 1 : size;
+  void *buf = sys_mmap((void *)0, mapSize, 0x1 | 0x2, 0x02 | 0x20, -1, 0);
+  register_allocation(buf, mapSize);
   return buf;
 }}
 
@@ -1029,6 +1169,7 @@ __attribute__((used, noinline)) static void *malloc_impl(ulong size, ulong calle
   void *buf = alloc_rw_buffer(size);
 {trace_malloc_result_block}
 {trace_malloc_caller_block}
+{trace_dealloc_handoff_block}
   *rewrittenRa = 0;
 {malloc_return_rewrite_block}
   return buf;

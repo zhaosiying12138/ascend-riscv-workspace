@@ -431,6 +431,9 @@ def test_explicit_guest_memref_copy_trace_reads_live_regs_and_rewrites_repaired_
     assert 'asm volatile("mv %0, sp" : "=r"(memrefCallerSp));' in src
     assert 'asm volatile("mv %0, s0" : "=r"(memrefCallerFp));' in src
     assert "dstStrides[axis] = repairedDstStrides[axis];" in src
+    assert 'trace_qword_window("TRACE dealloc-pre ptrs", (const ulong *)liveS4, 4);' in src
+    assert 'trace_byte_window("TRACE dealloc-post flags-out", (const unsigned char *)liveS1, 4);' in src
+    assert "ulong mapSize = size == 0 ? 1 : size;" in src
 
 
 def test_kernel_in_thread(device):
