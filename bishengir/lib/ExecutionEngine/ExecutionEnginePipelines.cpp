@@ -47,6 +47,30 @@ bool isRiscvVectorTarget(const execution_engine::CPURunnerPipelineOptions &optio
          options.targetFeatures.find("+v") != std::string::npos;
 }
 
+unsigned getRiscvVectorizeWidth(
+    const execution_engine::CPURunnerPipelineOptions &options) {
+  constexpr unsigned kFallbackZvlBits = 128;
+  constexpr unsigned kTargetVectorizeBits = 128;
+  unsigned zvlBits = kFallbackZvlBits;
+  SmallVector<StringRef> features;
+  StringRef(options.targetFeatures).split(features, ',', /*MaxSplit=*/-1,
+                                          /*KeepEmpty=*/false);
+  for (StringRef feature : features) {
+    feature = feature.trim();
+    if (!feature.consume_front("+zvl") || !feature.consume_back("b"))
+      continue;
+    unsigned parsedBits = 0;
+    if (feature.getAsInteger(10, parsedBits))
+      continue;
+    zvlBits = parsedBits;
+    break;
+  }
+  // Keep the fixed vector width within one minimum hardware VLEN. The public
+  // no-zfh path still scalarizes some half<->float conversions via soft-fp
+  // libcalls, and wider fixed vectors force RVV spills across those calls.
+  return std::max(1u, zvlBits / kTargetVectorizeBits);
+}
+
 class SetLLVMModuleTargetPass
     : public PassWrapper<SetLLVMModuleTargetPass, OperationPass<ModuleOp>> {
 public:
@@ -147,7 +171,7 @@ void execution_engine::buildCPURunnerPipeline(
   if (isRiscvVectorTarget(options)) {
     pm.addPass(createConvertLinalgToAffineLoopsPass());
     affine::AffineVectorizeOptions vectorizeOptions;
-    vectorizeOptions.vectorSizes = {128};
+    vectorizeOptions.vectorSizes = {getRiscvVectorizeWidth(options)};
     pm.addNestedPass<func::FuncOp>(affine::createAffineVectorize(vectorizeOptions));
     // RISCV vector lowering leaves transfer ops behind unless they are
     // scalarized before the SCF/LLVM tail.
