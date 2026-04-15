@@ -668,6 +668,8 @@ def hivm_to_llvmmlir(hivm: str, metadata, opt):
                 target["cpu"],
                 "--target-features",
                 target["features"],
+                "--riscv-vectorize-width",
+                str(max(0, int(getattr(opt, "riscv_vectorize_width", 0)))),
                 "--target-abi",
                 target["abi"],
                 "--bishengir-opt",
@@ -791,6 +793,7 @@ def cpuasm_to_cpuelf(cpuasm: str, metadata, opt):
             "hash": metadata["hash"],
             "emit_artifacts_dir": getattr(opt, "emit_artifacts_dir", ""),
             "target_features": getattr(opt, "target_features", ""),
+            "riscv_vectorize_width": int(getattr(opt, "riscv_vectorize_width", 0)),
             "target_abi": getattr(opt, "target_abi", ""),
             "target_sysroot": getattr(opt, "target_sysroot", ""),
             "clang_march": _riscv_march_from_target_features(
@@ -1480,6 +1483,7 @@ class CPUOptions:
     target_triple: str = ""
     target_cpu: str = ""
     target_features: str = ""
+    riscv_vectorize_width: int = 0
     target_abi: str = ""
     target_data_layout: str = ""
     target_sysroot: str = ""
@@ -1532,7 +1536,7 @@ class CPUOptions:
         env_qemu_cpu = os.getenv("TRITON_QEMU_CPU", "")
         env_qemu_sysroot = os.getenv("TRITON_QEMU_SYSROOT", "")
         env_target_features = os.getenv("TRITON_CPU_TARGET_FEATURES", "")
-        env_target_features = os.getenv("TRITON_CPU_TARGET_FEATURES", "")
+        env_riscv_vectorize_width = os.getenv("TRITON_CPU_RISCV_VECTORIZE_WIDTH", "")
 
         if env_partition_workers:
             object.__setattr__(self, "qemu_partition_workers", int(env_partition_workers))
@@ -1554,8 +1558,8 @@ class CPUOptions:
             object.__setattr__(self, "qemu_sysroot", env_qemu_sysroot)
         if env_target_features:
             object.__setattr__(self, "target_features", env_target_features)
-        if env_target_features:
-            object.__setattr__(self, "target_features", env_target_features)
+        if env_riscv_vectorize_width:
+            object.__setattr__(self, "riscv_vectorize_width", int(env_riscv_vectorize_width))
 
         if self.qemu_partition_workers < 1:
             object.__setattr__(self, "qemu_partition_workers", 1)
@@ -1680,6 +1684,7 @@ class AscendBackend(BaseBackend):
                 "target_triple": metadata.target_triple,
                 "target_cpu": metadata.target_cpu,
                 "target_features": metadata.target_features,
+                "riscv_vectorize_width": metadata.riscv_vectorize_width,
                 "target_abi": metadata.target_abi,
                 "target_data_layout": metadata.target_data_layout,
                 "target_sysroot": metadata.target_sysroot,
