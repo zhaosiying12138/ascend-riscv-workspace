@@ -265,22 +265,98 @@ def _parse_partition_json(raw_value, default):
     return raw_value
 
 
+class PartitionRejectionError(RuntimeError):
+    def __init__(self, code: str, message: str, details=None):
+        super().__init__(message)
+        self.code = code
+        self.details = details or {}
+
+
+def _raise_partition_rejection(code: str, message: str, **details):
+    raise PartitionRejectionError(code, message, details)
+
+
+def _partition_arg_descriptor_map(packed_metadata):
+    descriptors = packed_metadata.get("arg_descriptors", [])
+    return {
+        int(desc["arg_index"]): desc
+        for desc in descriptors
+        if isinstance(desc, dict) and "arg_index" in desc
+    }
+
+
+def _partition_arg_display_name(arg_index: int, packed_metadata):
+    descriptor = _partition_arg_descriptor_map(packed_metadata).get(arg_index, {})
+    if descriptor.get("name"):
+        return descriptor["name"]
+    arg_names = packed_metadata.get("arg_names", [])
+    if arg_index < len(arg_names):
+        return arg_names[arg_index]
+    return f"arg{arg_index}"
+
+
+def _emit_partition_rejection_artifact(
+    packed_metadata,
+    error: PartitionRejectionError,
+    partition_count: int,
+    dependencies,
+    linkages,
+):
+    payload = {
+        "code": error.code,
+        "message": str(error),
+        "partition_count": partition_count,
+        "partition_axis": int(packed_metadata.get("qemu_partition_axis", 0)),
+        "partition_arg_names": _parse_partition_json(
+            packed_metadata.get("qemu_partition_arg_names_json", ""), []
+        ),
+        "partition_arg_indices": _parse_partition_json(
+            packed_metadata.get("qemu_partition_arg_indices_json", ""), []
+        ),
+        "dependencies": dependencies,
+        "linkages": linkages,
+        "details": error.details,
+    }
+    _emit_runtime_artifact(
+        packed_metadata,
+        "partition_rejection.json",
+        json.dumps(payload, indent=2),
+        binary=False,
+    )
+
+
 def _get_partition_arg_indices(signature_items, packed_metadata):
     raw_names = _parse_partition_json(
         packed_metadata.get("qemu_partition_arg_names_json", ""), []
     )
     if raw_names:
         arg_descriptors = packed_metadata.get("arg_descriptors", [])
-        name_to_index = {desc["name"]: int(desc["arg_index"]) for desc in arg_descriptors}
+        name_to_index = {
+            desc["name"]: int(desc["arg_index"])
+            for desc in arg_descriptors
+            if isinstance(desc, dict) and desc.get("name")
+        }
         missing = [name for name in raw_names if name not in name_to_index]
         if missing:
-            raise RuntimeError(f"Unknown partition arg names: {missing}")
+            _raise_partition_rejection(
+                "unknown_partition_arg_names",
+                f"Unknown partition arg names: {missing}",
+                missing=missing,
+            )
         return {name_to_index[name] for name in raw_names}
     raw_indices = _parse_partition_json(
         packed_metadata.get("qemu_partition_arg_indices_json", ""), []
     )
     if raw_indices:
-        return {int(idx) for idx in raw_indices}
+        indices = {int(idx) for idx in raw_indices}
+        invalid = sorted(idx for idx in indices if idx < 0 or idx >= len(signature_items))
+        if invalid:
+            _raise_partition_rejection(
+                "invalid_partition_arg_indices",
+                f"Partition arg indices out of range: {invalid}",
+                invalid_indices=invalid,
+            )
+        return indices
     return {
         arg_index
         for arg_index, (_, ty) in enumerate(signature_items)
@@ -288,31 +364,175 @@ def _get_partition_arg_indices(signature_items, packed_metadata):
     }
 
 
-def _slice_tensor_partition(tensor: torch.Tensor, axis: int, partition_id: int, partition_count: int):
-    if tensor.dim() == 0:
-        raise RuntimeError("Cannot partition a scalar tensor argument")
-    dim_size = tensor.shape[axis]
+def _compute_partition_slice(dim_size: int, partition_id: int, partition_count: int):
     base = dim_size // partition_count
     rem = dim_size % partition_count
     part_size = base + (1 if partition_id < rem else 0)
     start = partition_id * base + min(partition_id, rem)
+    return start, part_size
+
+
+def _resolve_partition_axis(arg_index: int, tensor: torch.Tensor, packed_metadata):
+    default_axis = int(packed_metadata.get("qemu_partition_axis", 0))
+    descriptor = _partition_arg_descriptor_map(packed_metadata).get(arg_index, {})
+    arg_name = str(descriptor.get("name") or descriptor.get("arg_key") or "").lower()
+    if arg_name in {"q", "k", "v", "out"} and tensor.dim() > 2:
+        return 2, True
+    if arg_name in {"lse", "tmp"} and tensor.dim() > 1:
+        return 1, True
+    if tensor.dim() == 0:
+        _raise_partition_rejection(
+            "scalar_partition_arg",
+            f"Cannot partition scalar tensor argument {arg_index}",
+            arg_index=arg_index,
+            name=_partition_arg_display_name(arg_index, packed_metadata),
+        )
+    if default_axis < 0 or default_axis >= tensor.dim():
+        _raise_partition_rejection(
+            "invalid_partition_axis",
+            (
+                f"Partition axis {default_axis} is invalid for argument {arg_index} "
+                f"with rank {tensor.dim()}"
+            ),
+            arg_index=arg_index,
+            name=_partition_arg_display_name(arg_index, packed_metadata),
+            axis=default_axis,
+            rank=tensor.dim(),
+        )
+    return default_axis, False
+
+
+def _slice_tensor_partition(tensor: torch.Tensor, axis: int, partition_id: int, partition_count: int):
+    if tensor.dim() == 0:
+        _raise_partition_rejection("scalar_partition_arg", "Cannot partition a scalar tensor argument")
+    if axis < 0 or axis >= tensor.dim():
+        _raise_partition_rejection(
+            "invalid_partition_axis",
+            f"Partition axis {axis} is invalid for tensor rank {tensor.dim()}",
+            axis=axis,
+            rank=tensor.dim(),
+        )
+    dim_size = tensor.shape[axis]
+    start, part_size = _compute_partition_slice(dim_size, partition_id, partition_count)
     return tensor.narrow(axis, start, part_size)
 
 
-def _materialize_partition_args(signature_items, args, packed_metadata, partition_id: int):
+def _build_partition_execution_plan(signature_items, args, packed_metadata, gridX, gridY, gridZ):
     partition_count = int(packed_metadata.get("qemu_partition_workers", 1))
-    axis = int(packed_metadata.get("qemu_partition_axis", 0))
-    partition_arg_indices = _get_partition_arg_indices(signature_items, packed_metadata)
-    partitioned_args = list(args)
+    partition_arg_indices = sorted(_get_partition_arg_indices(signature_items, packed_metadata))
+    partition_arg_names = [
+        _partition_arg_display_name(arg_index, packed_metadata) for arg_index in partition_arg_indices
+    ]
+    partition_args_by_id = {partition_id: list(args) for partition_id in range(partition_count)}
+    worker_plans = {
+        partition_id: {
+            "partition_id": partition_id,
+            "launch_grid": [int(gridX), int(gridY), int(gridZ)],
+            "dependencies": [],
+            "linkages": [],
+            "arg_slices": [],
+        }
+        for partition_id in range(partition_count)
+    }
+    descriptor_map = _partition_arg_descriptor_map(packed_metadata)
+    nheads_arg_index = next(
+        (
+            int(desc["arg_index"])
+            for desc in packed_metadata.get("arg_descriptors", [])
+            if isinstance(desc, dict) and str(desc.get("name", "")).lower() == "nheads"
+        ),
+        None,
+    )
+    batch_size = None
+    saw_partition_tensor = False
     for arg_index, ((_, ty), arg) in enumerate(zip(signature_items, args)):
-        if arg_index not in partition_arg_indices or not ty.startswith("*") or arg is None:
+        if arg_index not in partition_arg_indices:
+            continue
+        if not ty.startswith("*"):
+            _raise_partition_rejection(
+                "scalar_partition_arg",
+                f"Cannot partition non-pointer argument {arg_index}",
+                arg_index=arg_index,
+                name=_partition_arg_display_name(arg_index, packed_metadata),
+            )
+        if arg is None:
             continue
         if not isinstance(arg, torch.Tensor):
-            raise TypeError(
-                f"Partitioned RISCV launcher expects tensor arguments for pointer parameter {arg_index}"
+            _raise_partition_rejection(
+                "non_tensor_partition_arg",
+                f"Partitioned RISCV launcher expects tensor arguments for pointer parameter {arg_index}",
+                arg_index=arg_index,
+                name=_partition_arg_display_name(arg_index, packed_metadata),
             )
-        partitioned_args[arg_index] = _slice_tensor_partition(arg, axis, partition_id, partition_count)
-    return partitioned_args
+        saw_partition_tensor = True
+        axis, partitions_head_dim = _resolve_partition_axis(arg_index, arg, packed_metadata)
+        arg_name = _partition_arg_display_name(arg_index, packed_metadata)
+        descriptor = descriptor_map.get(arg_index, {})
+        global_shape = list(arg.shape)
+        if partitions_head_dim:
+            if batch_size is None:
+                batch_size = int(arg.shape[0])
+            elif batch_size != int(arg.shape[0]):
+                _raise_partition_rejection(
+                    "inconsistent_partition_batch",
+                    "Partitioned head-axis tensors disagree on batch dimension",
+                    arg_index=arg_index,
+                    name=arg_name,
+                    expected_batch=batch_size,
+                    actual_batch=int(arg.shape[0]),
+                )
+        for partition_id in range(partition_count):
+            start, part_size = _compute_partition_slice(int(arg.shape[axis]), partition_id, partition_count)
+            sliced = _slice_tensor_partition(arg, axis, partition_id, partition_count)
+            partition_args_by_id[partition_id][arg_index] = sliced
+            worker_plan = worker_plans[partition_id]
+            worker_plan["arg_slices"].append(
+                {
+                    "arg_index": arg_index,
+                    "name": arg_name,
+                    "kind": descriptor.get("kind", "tensor"),
+                    "axis": axis,
+                    "global_shape": global_shape,
+                    "slice_start": start,
+                    "slice_size": part_size,
+                    "local_shape": list(sliced.shape),
+                    "partitions_head_dim": partitions_head_dim,
+                }
+            )
+            if partitions_head_dim:
+                local_nheads = int(sliced.shape[axis])
+                if "local_nheads" in worker_plan and worker_plan["local_nheads"] != local_nheads:
+                    _raise_partition_rejection(
+                        "inconsistent_local_nheads",
+                        "Partitioned head-axis tensors disagree on local nheads",
+                        partition_id=partition_id,
+                        arg_index=arg_index,
+                        name=arg_name,
+                        expected_local_nheads=worker_plan["local_nheads"],
+                        actual_local_nheads=local_nheads,
+                    )
+                worker_plan["local_nheads"] = local_nheads
+    if not saw_partition_tensor:
+        _raise_partition_rejection(
+            "missing_partition_tensors",
+            "Partitioned launch did not resolve any tensor arguments to slice",
+            partition_arg_indices=partition_arg_indices,
+            partition_arg_names=partition_arg_names,
+        )
+    for partition_id, worker_plan in worker_plans.items():
+        if batch_size is not None and "local_nheads" in worker_plan:
+            worker_plan["launch_grid"][1] = int(batch_size * worker_plan["local_nheads"])
+            if nheads_arg_index is not None:
+                partition_args_by_id[partition_id][nheads_arg_index] = int(worker_plan["local_nheads"])
+    return partition_args_by_id, {
+        "partition_count": partition_count,
+        "original_grid": [int(gridX), int(gridY), int(gridZ)],
+        "partition_arg_indices": partition_arg_indices,
+        "partition_arg_names": partition_arg_names,
+        "dependencies": [],
+        "linkages": [],
+        "workers": [worker_plans[partition_id] for partition_id in range(partition_count)],
+    }
 
 
 def _build_partition_waves(partition_count: int, dependencies):
@@ -321,6 +541,14 @@ def _build_partition_waves(partition_count: int, dependencies):
     for producer, consumer in dependencies:
         producer = int(producer)
         consumer = int(consumer)
+        if producer not in deps_by_consumer or consumer not in deps_by_consumer:
+            _raise_partition_rejection(
+                "invalid_partition_dependency",
+                f"Partition dependency ({producer}, {consumer}) is out of range",
+                producer_partition=producer,
+                consumer_partition=consumer,
+                partition_count=partition_count,
+            )
         deps_by_consumer[consumer].add(producer)
         users_by_producer[producer].add(consumer)
 
@@ -340,8 +568,58 @@ def _build_partition_waves(partition_count: int, dependencies):
                     next_ready.append(consumer)
         ready = sorted(next_ready)
     if visited != partition_count:
-        raise RuntimeError("Partition dependency graph contains a cycle")
+        _raise_partition_rejection(
+            "partition_dependency_cycle",
+            "Partition dependency graph contains a cycle",
+            dependencies=dependencies,
+        )
     return waves
+
+
+def _validate_partition_linkages(partition_args_by_id, linkages):
+    for linkage in linkages:
+        producer_partition = int(linkage["producer_partition"])
+        consumer_partition = int(linkage["consumer_partition"])
+        producer_arg_index = int(linkage["producer_arg_index"])
+        consumer_arg_index = int(linkage["consumer_arg_index"])
+        if producer_partition not in partition_args_by_id or consumer_partition not in partition_args_by_id:
+            _raise_partition_rejection(
+                "invalid_partition_linkage_partition",
+                (
+                    f"Partition linkage ({producer_partition} -> {consumer_partition}) "
+                    "references an invalid partition"
+                ),
+                producer_partition=producer_partition,
+                consumer_partition=consumer_partition,
+                linkage=linkage,
+            )
+        if producer_arg_index >= len(partition_args_by_id[producer_partition]) or consumer_arg_index >= len(
+            partition_args_by_id[consumer_partition]
+        ):
+            _raise_partition_rejection(
+                "invalid_partition_linkage_arg",
+                "Partition linkage references an invalid argument index",
+                linkage=linkage,
+            )
+        producer_tensor = partition_args_by_id[producer_partition][producer_arg_index]
+        consumer_tensor = partition_args_by_id[consumer_partition][consumer_arg_index]
+        if not isinstance(producer_tensor, torch.Tensor) or not isinstance(consumer_tensor, torch.Tensor):
+            _raise_partition_rejection(
+                "partition_linkage_tensor_only",
+                "Partition linkage currently supports tensor arguments only",
+                linkage=linkage,
+            )
+        if producer_tensor.shape != consumer_tensor.shape:
+            _raise_partition_rejection(
+                "partition_linkage_shape_mismatch",
+                (
+                    f"Partition linkage shape mismatch: producer {producer_tensor.shape} "
+                    f"vs consumer {consumer_tensor.shape}"
+                ),
+                linkage=linkage,
+                producer_shape=list(producer_tensor.shape),
+                consumer_shape=list(consumer_tensor.shape),
+            )
 
 
 def _apply_partition_linkages(partition_args_by_id, linkages, completed_partitions, current_wave):
@@ -354,12 +632,6 @@ def _apply_partition_linkages(partition_args_by_id, linkages, completed_partitio
         consumer_arg_index = int(linkage["consumer_arg_index"])
         producer_tensor = partition_args_by_id[producer_partition][producer_arg_index]
         consumer_tensor = partition_args_by_id[consumer_partition][consumer_arg_index]
-        if not isinstance(producer_tensor, torch.Tensor) or not isinstance(consumer_tensor, torch.Tensor):
-            raise TypeError("Partition linkage currently supports tensor arguments only")
-        if producer_tensor.shape != consumer_tensor.shape:
-            raise RuntimeError(
-                f"Partition linkage shape mismatch: producer {producer_tensor.shape} vs consumer {consumer_tensor.shape}"
-            )
         with torch.no_grad():
             consumer_tensor.copy_(producer_tensor)
 
@@ -595,6 +867,7 @@ def _generate_riscv_explicit_hivm_guest_src(signature_items, kernel_name: str, p
 int traceExpectNextHeadPostBypassExtend = 0;
 int traceEnableNextHeadStoreBypass = 0;
 int traceNextHeadStoreBypassIndex = 0;
+ulong traceNextHeadPostBypassResumeRa = 0;
 
 __attribute__((used, noinline)) void __triton_trace_next_head_extendhfsf2(
     ulong callerRa, ulong liveFp, ulong liveS11, ulong liveS2, ulong liveS6, ulong liveS7, ulong liveT0, ulong liveS4) {
@@ -618,6 +891,30 @@ __attribute__((used, noinline)) void __triton_trace_next_head_post_bypass_extend
   (void)liveS7;
   (void)liveT0;
   (void)liveS4;
+}
+
+__attribute__((used, noinline)) void __triton_trace_next_head_store_rewrite_pre(
+    ulong callerRa, ulong resumeRa, ulong liveFp, ulong liveSp, ulong liveS4, ulong liveS9, ulong altBase) {
+  (void)callerRa;
+  (void)resumeRa;
+  (void)liveFp;
+  (void)liveSp;
+  (void)liveS4;
+  (void)liveS9;
+  (void)altBase;
+}
+
+__attribute__((used, noinline)) void __triton_trace_next_head_store_rewrite_post(
+    ulong callerRa, ulong resumeRa, ulong liveFp, ulong preSp, ulong postSp, ulong postS4, ulong postS9,
+    ulong altBase) {
+  (void)callerRa;
+  (void)resumeRa;
+  (void)liveFp;
+  (void)preSp;
+  (void)postSp;
+  (void)postS4;
+  (void)postS9;
+  (void)altBase;
 }
 
 __attribute__((used, noinline)) ulong __triton_maybe_bypass_next_head_extend_store(
@@ -2865,12 +3162,23 @@ def make_riscv_qemu_launcher(signature_items, kernel_name):
             asm_src = _normalize_asm_source(cu_function)
             elf_path = _compile_riscv_guest_elf(asm_src, signature_items, packed_metadata)
         partition_count = int(packed_metadata.get("qemu_partition_workers", 1))
-        dependencies = _parse_partition_json(
-            packed_metadata.get("qemu_partition_dependencies_json", ""), []
-        )
-        linkages = _parse_partition_json(
-            packed_metadata.get("qemu_partition_linkages_json", ""), []
-        )
+        try:
+            dependencies = _parse_partition_json(
+                packed_metadata.get("qemu_partition_dependencies_json", ""), []
+            )
+            linkages = _parse_partition_json(
+                packed_metadata.get("qemu_partition_linkages_json", ""), []
+            )
+        except json.JSONDecodeError as error:
+            rejection = PartitionRejectionError(
+                "invalid_partition_json",
+                f"Invalid partition JSON metadata: {error}",
+                {"error": str(error)},
+            )
+            _emit_partition_rejection_artifact(
+                packed_metadata, rejection, partition_count, [], []
+            )
+            raise RuntimeError(str(rejection)) from error
 
         if partition_count <= 1:
             _launch_single_riscv_partition(
@@ -2878,51 +3186,60 @@ def make_riscv_qemu_launcher(signature_items, kernel_name):
             )
             return
 
-        partition_args_by_id = {
-            partition_id: _materialize_partition_args(
-                signature_items, args, packed_metadata, partition_id
+        try:
+            partition_args_by_id, partition_plan = _build_partition_execution_plan(
+                signature_items, args, packed_metadata, gridX, gridY, gridZ
             )
-            for partition_id in range(partition_count)
-        }
-        partition_plan = {
-            "partition_count": partition_count,
-            "partition_axis": int(packed_metadata.get("qemu_partition_axis", 0)),
-            "partition_arg_indices": sorted(_get_partition_arg_indices(signature_items, packed_metadata)),
-            "partition_arg_names": _parse_partition_json(
-                packed_metadata.get("qemu_partition_arg_names_json", ""), []
-            ),
-            "dependencies": dependencies,
-            "linkages": linkages,
-        }
-        _emit_runtime_artifact(
-            packed_metadata,
-            "partition_plan.json",
-            json.dumps(partition_plan, indent=2),
-            binary=False,
-        )
-        completed_partitions = set()
-        for wave in _build_partition_waves(partition_count, dependencies):
-            _apply_partition_linkages(
-                partition_args_by_id, linkages, completed_partitions, wave
-            )
-            with ThreadPoolExecutor(max_workers=len(wave)) as executor:
-                futures = [
-                    executor.submit(
-                        _launch_single_riscv_partition,
-                        elf_path,
-                        signature_items,
-                        packed_metadata,
-                        partition_args_by_id[partition_id],
-                        partition_id,
-                        gridX,
-                        gridY,
-                        gridZ,
-                    )
-                    for partition_id in wave
+            partition_plan["dependencies"] = dependencies
+            partition_plan["linkages"] = linkages
+            for worker in partition_plan["workers"]:
+                partition_id = int(worker["partition_id"])
+                worker["dependencies"] = [
+                    int(producer)
+                    for producer, consumer in dependencies
+                    if int(consumer) == partition_id
                 ]
-                for future in futures:
-                    future.result()
-            completed_partitions.update(wave)
+                worker["linkages"] = [
+                    linkage
+                    for linkage in linkages
+                    if int(linkage["producer_partition"]) == partition_id
+                    or int(linkage["consumer_partition"]) == partition_id
+                ]
+            _validate_partition_linkages(partition_args_by_id, linkages)
+            _emit_runtime_artifact(
+                packed_metadata,
+                "partition_plan.json",
+                json.dumps(partition_plan, indent=2),
+                binary=False,
+            )
+            completed_partitions = set()
+            for wave in _build_partition_waves(partition_count, dependencies):
+                _apply_partition_linkages(
+                    partition_args_by_id, linkages, completed_partitions, wave
+                )
+                with ThreadPoolExecutor(max_workers=len(wave)) as executor:
+                    futures = [
+                        executor.submit(
+                            _launch_single_riscv_partition,
+                            elf_path,
+                            signature_items,
+                            packed_metadata,
+                            partition_args_by_id[partition_id],
+                            partition_id,
+                            partition_plan["workers"][partition_id]["launch_grid"][0],
+                            partition_plan["workers"][partition_id]["launch_grid"][1],
+                            partition_plan["workers"][partition_id]["launch_grid"][2],
+                        )
+                        for partition_id in wave
+                    ]
+                    for future in futures:
+                        future.result()
+                completed_partitions.update(wave)
+        except PartitionRejectionError as error:
+            _emit_partition_rejection_artifact(
+                packed_metadata, error, partition_count, dependencies, linkages
+            )
+            raise RuntimeError(str(error)) from error
 
     return launch
 

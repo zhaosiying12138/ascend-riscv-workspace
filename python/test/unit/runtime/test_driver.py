@@ -323,6 +323,149 @@ def test_guest_malloc_return_site_rewrite_matches_second_head_zero_fill_skip():
     assert ascend_cpu_driver._guest_malloc_return_site_rewrite(32832, 0x13A94) is None
 
 
+def _make_partition_test_metadata(tmp_path, *, hash_value="partitionhash", arg_names=None, dependencies=None, linkages=None):
+    arg_names = arg_names if arg_names is not None else ["Q", "K", "V", "Out", "Lse", "TMP"]
+    dependencies = dependencies if dependencies is not None else []
+    linkages = linkages if linkages is not None else []
+    return {
+        "hash": hash_value,
+        "emit_artifacts_dir": str(tmp_path),
+        "qemu_partition_workers": 2,
+        "qemu_partition_axis": 0,
+        "qemu_partition_arg_names_json": json.dumps(arg_names),
+        "qemu_partition_dependencies_json": json.dumps(dependencies),
+        "qemu_partition_linkages_json": json.dumps(linkages),
+        "arg_names": ["Q", "K", "V", "Out", "Lse", "TMP", "nheads"],
+        "arg_descriptors": [
+            {"arg_index": 0, "name": "Q", "kind": "tensor"},
+            {"arg_index": 1, "name": "K", "kind": "tensor"},
+            {"arg_index": 2, "name": "V", "kind": "tensor"},
+            {"arg_index": 3, "name": "Out", "kind": "tensor"},
+            {"arg_index": 4, "name": "Lse", "kind": "tensor"},
+            {"arg_index": 5, "name": "TMP", "kind": "tensor"},
+            {"arg_index": 6, "name": "nheads", "kind": "scalar"},
+        ],
+    }
+
+
+def _make_partition_test_inputs():
+    q = torch.zeros((1, 128, 2, 64), dtype=torch.float16)
+    k = torch.zeros((1, 128, 2, 64), dtype=torch.float16)
+    v = torch.zeros((1, 128, 2, 64), dtype=torch.float16)
+    out = torch.zeros((1, 128, 2, 64), dtype=torch.float16)
+    lse = torch.zeros((1, 2, 128), dtype=torch.float32)
+    tmp = torch.zeros((1, 2, 128), dtype=torch.float32)
+    return [q, k, v, out, lse, tmp, 2]
+
+
+def test_partition_plan_uses_per_argument_axes_and_local_grid_y(monkeypatch, tmp_path):
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    signature_items = [
+        ("Q", "*fp16"),
+        ("K", "*fp16"),
+        ("V", "*fp16"),
+        ("Out", "*fp16"),
+        ("Lse", "*fp32"),
+        ("TMP", "*fp32"),
+        ("nheads", "i32"),
+    ]
+    packed_metadata = _make_partition_test_metadata(tmp_path)
+    launch_calls = []
+
+    monkeypatch.setattr(ascend_cpu_driver, "_materialize_prebuilt_elf", lambda *_: "/tmp/fake.elf")
+
+    def fake_launch(elf_path, signature_items_arg, packed_metadata_arg, args, partition_id, grid_x, grid_y, grid_z):
+        launch_calls.append(
+            {
+                "partition_id": partition_id,
+                "grid": (grid_x, grid_y, grid_z),
+                "q_shape": list(args[0].shape),
+                "lse_shape": list(args[4].shape),
+                "local_nheads": args[6],
+            }
+        )
+
+    monkeypatch.setattr(ascend_cpu_driver, "_launch_single_riscv_partition", fake_launch)
+
+    launcher = ascend_cpu_driver.make_riscv_qemu_launcher(signature_items, "_fwd_kernel")
+    launcher(1, 2, 1, None, b"elf", packed_metadata, None, None, None, *_make_partition_test_inputs())
+
+    partition_plan = json.loads((tmp_path / packed_metadata["hash"] / "partition_plan.json").read_text())
+    assert partition_plan["original_grid"] == [1, 2, 1]
+    assert [worker["launch_grid"] for worker in partition_plan["workers"]] == [[1, 1, 1], [1, 1, 1]]
+    worker0_slices = {entry["name"]: entry for entry in partition_plan["workers"][0]["arg_slices"]}
+    worker1_slices = {entry["name"]: entry for entry in partition_plan["workers"][1]["arg_slices"]}
+    assert worker0_slices["Q"]["axis"] == 2
+    assert worker0_slices["Q"]["slice_start"] == 0
+    assert worker0_slices["Q"]["slice_size"] == 1
+    assert worker1_slices["Q"]["slice_start"] == 1
+    assert worker0_slices["Lse"]["axis"] == 1
+    assert worker0_slices["Lse"]["slice_size"] == 1
+    assert [call["grid"] for call in sorted(launch_calls, key=lambda item: item["partition_id"])] == [
+        (1, 1, 1),
+        (1, 1, 1),
+    ]
+    assert all(call["q_shape"] == [1, 128, 1, 64] for call in launch_calls)
+    assert all(call["lse_shape"] == [1, 1, 128] for call in launch_calls)
+    assert all(call["local_nheads"] == 1 for call in launch_calls)
+
+
+def test_partition_rejection_artifact_is_emitted_before_raise(monkeypatch, tmp_path):
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    signature_items = [
+        ("Q", "*fp16"),
+        ("nheads", "i32"),
+    ]
+    packed_metadata = _make_partition_test_metadata(
+        tmp_path,
+        hash_value="rejecthash",
+        arg_names=["Missing"],
+    )
+
+    monkeypatch.setattr(ascend_cpu_driver, "_materialize_prebuilt_elf", lambda *_: "/tmp/fake.elf")
+
+    launcher = ascend_cpu_driver.make_riscv_qemu_launcher(signature_items, "_fwd_kernel")
+    with pytest.raises(RuntimeError, match="Unknown partition arg names"):
+        launcher(1, 2, 1, None, b"elf", packed_metadata, None, None, None, torch.zeros((1, 128, 2, 64)), 2)
+
+    rejection = json.loads((tmp_path / "rejecthash" / "partition_rejection.json").read_text())
+    assert rejection["code"] == "unknown_partition_arg_names"
+    assert rejection["partition_count"] == 2
+    assert rejection["details"]["missing"] == ["Missing"]
+
+
+def test_partition_dependency_cycle_emits_rejection_artifact(monkeypatch, tmp_path):
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    signature_items = [
+        ("Q", "*fp16"),
+        ("K", "*fp16"),
+        ("V", "*fp16"),
+        ("Out", "*fp16"),
+        ("Lse", "*fp32"),
+        ("TMP", "*fp32"),
+        ("nheads", "i32"),
+    ]
+    packed_metadata = _make_partition_test_metadata(
+        tmp_path,
+        hash_value="cyclehash",
+        dependencies=[[0, 1], [1, 0]],
+    )
+
+    monkeypatch.setattr(ascend_cpu_driver, "_materialize_prebuilt_elf", lambda *_: "/tmp/fake.elf")
+    monkeypatch.setattr(ascend_cpu_driver, "_launch_single_riscv_partition", lambda *args, **kwargs: None)
+
+    launcher = ascend_cpu_driver.make_riscv_qemu_launcher(signature_items, "_fwd_kernel")
+    with pytest.raises(RuntimeError, match="contains a cycle"):
+        launcher(1, 2, 1, None, b"elf", packed_metadata, None, None, None, *_make_partition_test_inputs())
+
+    rejection = json.loads((tmp_path / "cyclehash" / "partition_rejection.json").read_text())
+    assert rejection["code"] == "partition_dependency_cycle"
+    assert rejection["dependencies"] == [[0, 1], [1, 0]]
+
+
 def test_llvm_path_falls_back_to_standalone_install(monkeypatch, tmp_path):
     from triton.backends.ascend import utils as ascend_utils
 
@@ -427,6 +570,9 @@ def test_no_zfh_guest_runner_uses_external_fp16_helpers():
     assert "__truncsfhf2_bits_entry" not in src
     assert '".globl __extendhfsf2\\n"' not in src
     assert '".globl __truncsfhf2\\n"' not in src
+    assert "ulong traceNextHeadPostBypassResumeRa = 0;" in src
+    assert "void __triton_trace_next_head_store_rewrite_pre(" in src
+    assert "void __triton_trace_next_head_store_rewrite_post(" in src
 
 
 def test_explicit_guest_memref_copy_trace_reads_live_regs_and_rewrites_repaired_strides(monkeypatch):
