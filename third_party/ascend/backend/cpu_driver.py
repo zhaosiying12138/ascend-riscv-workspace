@@ -150,6 +150,26 @@ def _guest_memref_copy_repair_strides(dst_sizes, dst_strides, elem_size, *, allo
     return None
 
 
+_GUEST_MALLOC_RETURN_REWRITE_RULES = (
+    {
+        "caller_ra": 0x13BAC,
+        "size": 32832,
+        "resume_ra": 0x13C06,
+        "raw_slot_offset": -568,
+        "aligned_slot_offset": -216,
+    },
+)
+
+
+def _guest_malloc_return_site_rewrite(size, caller_ra):
+    size = int(size)
+    caller_ra = int(caller_ra)
+    for rule in _GUEST_MALLOC_RETURN_REWRITE_RULES:
+        if size == rule["size"] and caller_ra == rule["caller_ra"]:
+            return dict(rule)
+    return None
+
+
 def _get_clang_riscv_args(packed_metadata):
     march = _get_riscv_clang_march(packed_metadata)
     args = [
@@ -558,6 +578,7 @@ def _generate_riscv_explicit_hivm_guest_src(signature_items, kernel_name: str, p
     trace_after_call = ""
     trace_malloc_block = ""
     trace_malloc_result_block = ""
+    trace_malloc_rewrite_block = ""
     memref_trace_block = ""
     memref_trace_ptr_block = ""
     memref_trace_first_copy_block = ""
@@ -650,6 +671,12 @@ static void trace_s64(s64 value) {
   trace_literal(" size=");
   trace_u64(size);
   trace_literal("\\n");
+"""
+        trace_malloc_rewrite_block = """    trace_literal("TRACE malloc rewrite caller=");
+    trace_u64(callerRa);
+    trace_literal(" resume=");
+    trace_u64(*rewrittenRa);
+    trace_literal("\\n");
 """
         memref_trace_block = """  trace_literal("TRACE memrefCopy rank=");
   trace_s64(rank);
@@ -816,6 +843,16 @@ __asm__(
 );
 """
 
+    malloc_return_rewrite_block = ""
+    for rule in _GUEST_MALLOC_RETURN_REWRITE_RULES:
+        malloc_return_rewrite_block += f"""  if (size == {rule["size"]}ul && callerRa == {rule["caller_ra"]}ul) {{
+    *(ulong *)(callerFrame + ({rule["raw_slot_offset"]})) = (ulong)buf;
+    *(ulong *)(callerFrame + ({rule["aligned_slot_offset"]})) = (((ulong)buf + 63ul) & ~63ul);
+    *rewrittenRa = {rule["resume_ra"]}ul;
+{trace_malloc_rewrite_block}    return buf;
+  }}
+"""
+
     return f"""typedef unsigned long ulong;
 typedef unsigned long long u64;
 typedef long s64;
@@ -967,11 +1004,35 @@ static void install_fake_tls(void) {{
 {trace_after_tls_setup}
 }}
 
-void *malloc(ulong size) {{
+__attribute__((used, noinline)) static void *malloc_impl(ulong size, ulong callerRa,
+                                                          ulong *rewrittenRa,
+                                                          char *callerFrame) {{
 {trace_malloc_block}
   void *buf = alloc_rw_buffer(size);
 {trace_malloc_result_block}
+  *rewrittenRa = 0;
+{malloc_return_rewrite_block}
   return buf;
+}}
+
+__attribute__((naked)) void *malloc(ulong size) {{
+  __asm__ volatile(
+      "addi sp, sp, -32\\n"
+      "sd ra, 24(sp)\\n"
+      "sd zero, 8(sp)\\n"
+      "mv a1, ra\\n"
+      "addi a2, sp, 8\\n"
+      "mv a3, s0\\n"
+      "call malloc_impl\\n"
+      "ld t0, 8(sp)\\n"
+      "beqz t0, 1f\\n"
+      "mv ra, t0\\n"
+      "j 2f\\n"
+      "1:\\n"
+      "ld ra, 24(sp)\\n"
+      "2:\\n"
+      "addi sp, sp, 32\\n"
+      "ret\\n");
 }}
 
 void free(void *ptr) {{

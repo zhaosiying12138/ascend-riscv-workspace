@@ -306,6 +306,20 @@ def test_guest_memref_copy_repair_fixes_overflowing_positive_stride():
     ) == [64, 1]
 
 
+def test_guest_malloc_return_site_rewrite_matches_second_head_zero_fill_skip():
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    assert ascend_cpu_driver._guest_malloc_return_site_rewrite(32832, 0x13BAC) == {
+        "caller_ra": 0x13BAC,
+        "size": 32832,
+        "resume_ra": 0x13C06,
+        "raw_slot_offset": -568,
+        "aligned_slot_offset": -216,
+    }
+    assert ascend_cpu_driver._guest_malloc_return_site_rewrite(65600, 0x13BAC) is None
+    assert ascend_cpu_driver._guest_malloc_return_site_rewrite(32832, 0x13A94) is None
+
+
 def test_llvm_path_falls_back_to_standalone_install(monkeypatch, tmp_path):
     from triton.backends.ascend import utils as ascend_utils
 
