@@ -36,4 +36,6 @@ module {
 // CHECK-RISCV-VEC-LLVMIR: @llvm.masked.load.v4f16
 // CHECK-RISCV-VEC-LLVMIR: fadd <4 x half>
 // CHECK-RISCV-VEC-LLVMIR: @llvm.masked.store.v4f16
-// CHECK-RISCV-VEC-LLVMIR-NOT: extractelement <4 x half>
+// CHECK-RISCV-VEC-LLVMIR-NOT: extractelement <4 x
+// CHECK-RISCV-VEC-LLVMIR-NOT: insertvalue [4 x <1 x
+// CHECK-RISCV-VEC-LLVMIR-NOT: store [4 x <1 x
