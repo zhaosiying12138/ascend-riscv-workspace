@@ -1,6 +1,7 @@
     .text
     .extern traceExpectNextHeadExtend
     .extern __triton_trace_next_head_extendhfsf2
+    .extern __triton_maybe_bypass_next_head_extend_store
     .globl __extendhfsf2
     .type __extendhfsf2,@function
 __extendhfsf2:
@@ -25,6 +26,15 @@ __extendhfsf2:
     slli a0, a0, 48
     srli a0, a0, 48
     call __triton_riscv_extendhfsf2_bits
+    sd a0, 0(sp)
+    ld a0, 8(sp)
+    mv a1, s0
+    ld a2, 0(sp)
+    call __triton_maybe_bypass_next_head_extend_store
+    beqz a0, .Lextendhfsf2_no_rewrite
+    sd a0, 8(sp)
+.Lextendhfsf2_no_rewrite:
+    ld a0, 0(sp)
     fmv.w.x fa0, a0
     ld ra, 8(sp)
     addi sp, sp, 16

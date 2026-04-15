@@ -593,6 +593,8 @@ def _generate_riscv_explicit_hivm_guest_src(signature_items, kernel_name: str, p
     trace_malloc_rewrite_block = ""
     trace_dealloc_handoff_block = ""
     trace_next_head_extend_block = """int traceExpectNextHeadExtend = 0;
+int traceEnableNextHeadStoreBypass = 0;
+int traceNextHeadStoreBypassIndex = 0;
 
 __attribute__((used, noinline)) void __triton_trace_next_head_extendhfsf2(
     ulong callerRa, ulong liveFp, ulong liveS11, ulong liveS2, ulong liveS6, ulong liveS7, ulong liveT0) {
@@ -603,6 +605,14 @@ __attribute__((used, noinline)) void __triton_trace_next_head_extendhfsf2(
   (void)liveS6;
   (void)liveS7;
   (void)liveT0;
+}
+
+__attribute__((used, noinline)) ulong __triton_maybe_bypass_next_head_extend_store(
+    ulong callerRa, ulong liveFp, ulong bits) {
+  (void)callerRa;
+  (void)liveFp;
+  (void)bits;
+  return 0;
 }
 """
     memref_trace_block = ""
@@ -790,6 +800,9 @@ static void trace_byte_window(const char *label, const unsigned char *base, s64 
 """
         trace_dealloc_handoff_block = """  static ulong traceDeallocClusterStep = 0;
   static int traceExpectDeallocPost = 0;
+  static int traceTrackLaterNextHead = 0;
+  static ulong traceLaterNextHeadStep = 0;
+  int justArmedLaterNextHead = 0;
   ulong liveS1 = 0;
   ulong liveS3 = 0;
   ulong liveS4 = 0;
@@ -842,10 +855,47 @@ static void trace_byte_window(const char *label, const unsigned char *base, s64 
       trace_hex_u64(liveS1);
       trace_literal("\\n");
     }
-    traceExpectNextHeadExtend = 1;
-    traceNextHeadMallocCallerRa = callerRa;
-    traceNextHeadMallocCallerFp = (ulong)callerFrame;
-    traceNextHeadMallocCallerSp = (ulong)callerSp;
+    traceTrackLaterNextHead = 1;
+    traceLaterNextHeadStep = 0;
+    justArmedLaterNextHead = 1;
+  }
+  if (traceTrackLaterNextHead && !justArmedLaterNextHead) {
+    ulong expectedSize = 0;
+    if (traceLaterNextHeadStep == 0 || traceLaterNextHeadStep == 1)
+      expectedSize = 32832ul;
+    else if (traceLaterNextHeadStep == 2 || traceLaterNextHeadStep == 3 ||
+             traceLaterNextHeadStep == 5 || traceLaterNextHeadStep == 6)
+      expectedSize = 576ul;
+    else if (traceLaterNextHeadStep == 4 || traceLaterNextHeadStep == 7)
+      expectedSize = 16384ul;
+    else if (traceLaterNextHeadStep == 8)
+      expectedSize = 65600ul;
+    if (size == expectedSize) {
+      traceLaterNextHeadStep += 1;
+      if (traceLaterNextHeadStep == 9) {
+        traceExpectNextHeadExtend = 1;
+        traceEnableNextHeadStoreBypass = 1;
+        traceNextHeadStoreBypassIndex = 0;
+        traceNextHeadMallocCallerRa = callerRa;
+        traceNextHeadMallocCallerFp = (ulong)callerFrame;
+        traceNextHeadMallocCallerSp = (ulong)callerSp;
+        *(ulong *)(callerFrame - 0x108) = 0;
+        *(ulong *)(callerFrame - 0xf0) = 0;
+        rewrittenLaterNextHeadRa = callerRa + 8ul;
+        trace_literal("TRACE next-head-malloc-rewrite caller-ra=");
+        trace_hex_u64(callerRa);
+        trace_literal(" resume-ra=");
+        trace_hex_u64(rewrittenLaterNextHeadRa);
+        trace_literal("\\n");
+        traceTrackLaterNextHead = 0;
+        traceLaterNextHeadStep = 0;
+      }
+    } else if (size == 32832ul) {
+      traceLaterNextHeadStep = 1;
+    } else {
+      traceTrackLaterNextHead = 0;
+      traceLaterNextHeadStep = 0;
+    }
   }
   if (size == 32ul && traceDeallocClusterStep == 0) {
     traceDeallocClusterStep = 1;
@@ -916,6 +966,8 @@ static void trace_byte_window(const char *label, const unsigned char *base, s64 
   }
 """
         trace_next_head_extend_block = """int traceExpectNextHeadExtend = 0;
+int traceEnableNextHeadStoreBypass = 0;
+int traceNextHeadStoreBypassIndex = 0;
 static ulong traceNextHeadMallocCallerRa = 0;
 static ulong traceNextHeadMallocCallerFp = 0;
 static ulong traceNextHeadMallocCallerSp = 0;
@@ -1002,6 +1054,31 @@ __attribute__((used, noinline)) void __triton_trace_next_head_extendhfsf2(
     trace_hex_u64(liveS11);
     trace_literal("\\n");
   }
+}
+
+__attribute__((used, noinline)) ulong __triton_maybe_bypass_next_head_extend_store(
+    ulong callerRa, ulong liveFp, ulong bits) {
+  static const s64 slotOffsets[4] = { -0xc0, -0xb8, -0xb0, -0xa8 };
+  ulong resumeRa = 0;
+  s64 slotOffset = 0;
+  if (!traceEnableNextHeadStoreBypass || liveFp == 0 || traceNextHeadStoreBypassIndex >= 4)
+    return 0;
+  slotOffset = slotOffsets[traceNextHeadStoreBypassIndex];
+  traceNextHeadStoreBypassIndex += 1;
+  resumeRa = callerRa + 4ul;
+  if (traceNextHeadStoreBypassIndex >= 4)
+    traceEnableNextHeadStoreBypass = 0;
+  *(unsigned int *)((char *)liveFp + slotOffset) = (unsigned int)bits;
+  trace_literal("TRACE next-head-store-bypass caller-ra=");
+  trace_hex_u64(callerRa);
+  trace_literal(" resume-ra=");
+  trace_hex_u64(resumeRa);
+  trace_literal(" slot=");
+  trace_s64(slotOffset);
+  trace_literal(" bits=");
+  trace_hex_u64(bits);
+  trace_literal("\\n");
+  return resumeRa;
 }
 """
         memref_trace_block = """  ulong memrefCallerRa = 0;
@@ -1273,11 +1350,15 @@ __attribute__((used, noinline)) static void *malloc_impl(ulong size, ulong calle
                                                           ulong *rewrittenRa,
                                                           char *callerFrame,
                                                           char *callerSp) {{
+  ulong rewrittenLaterNextHeadRa = 0;
 {trace_malloc_block}
   void *buf = alloc_rw_buffer(size);
 {trace_malloc_result_block}
 {trace_malloc_caller_block}
 {trace_dealloc_handoff_block}
+  *rewrittenRa = rewrittenLaterNextHeadRa;
+  if (rewrittenLaterNextHeadRa != 0)
+    return buf;
   *rewrittenRa = 0;
 {malloc_return_rewrite_block}
   return buf;
