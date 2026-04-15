@@ -79,6 +79,14 @@ def _get_riscv_guest_link_args(packed_metadata):
     return args
 
 
+def _ensure_executable_guest_elf(path):
+    current_mode = os.stat(path).st_mode
+    execute_bits = 0o111
+    if current_mode & execute_bits != execute_bits:
+        os.chmod(path, current_mode | execute_bits)
+    return path
+
+
 def _scalar_arg_bits(value, ty: str) -> int:
     if ty in ("i1", "i8", "i16", "i32", "i64", "u32", "u64"):
         return int(value) & 0xFFFFFFFFFFFFFFFF
@@ -102,13 +110,14 @@ def _read_tensor_bytes(path: Path, original: torch.Tensor, host_template: torch.
     raw = path.read_bytes()
     byte_tensor = torch.from_numpy(np.frombuffer(raw, dtype=np.uint8).copy())
     updated = host_template.clone()
-    expected_num_bytes = updated.numel() * updated.element_size()
+    updated_bytes = updated.view(torch.uint8).reshape(-1)
+    expected_num_bytes = updated_bytes.numel()
     if byte_tensor.numel() != expected_num_bytes:
         raise RuntimeError(
             f"Unexpected output size for {path}: got {byte_tensor.numel()} bytes, "
             f"expected {expected_num_bytes}"
         )
-    updated.view(torch.uint8).copy_(byte_tensor)
+    updated_bytes.copy_(byte_tensor)
     with torch.no_grad():
         original.copy_(updated.to(device=original.device, dtype=original.dtype))
 
@@ -248,13 +257,16 @@ def _generate_riscv_guest_src(signature_items, kernel_name: str, packed_metadata
         }[ty[1:]]
 
     launch_arg_layout = packed_metadata.get("qemu_launch_arg_layout", "")
+    total_memref_args = int(packed_metadata.get("qemu_total_memref_args", 0))
     trailing_launch_args = int(packed_metadata.get("qemu_trailing_launch_args", 0))
     hidden_memref_args = int(packed_metadata.get("qemu_hidden_memref_args", 0))
-    visible_tensor_args = int(packed_metadata.get("qemu_visible_tensor_args", 0))
+    pointer_arg_order = [
+        int(arg_index) for arg_index in packed_metadata.get("qemu_pointer_arg_order", [])
+    ]
     use_ttadapter_abi = (
         launch_arg_layout == "program_num_program_id"
         and trailing_launch_args == 6
-        and visible_tensor_args > 0
+        and total_memref_args > 0
     )
     guest_trace_enabled = os.getenv("TRITON_QEMU_GUEST_TRACE", "").strip().lower() not in (
         "",
@@ -264,8 +276,10 @@ def _generate_riscv_guest_src(signature_items, kernel_name: str, packed_metadata
     )
 
     extern_args: List[str] = []
+    scalar_extern_args: List[str] = []
     setup_lines: List[str] = []
     call_args: List[str] = []
+    scalar_call_args: List[str] = []
     save_lines: List[str] = []
     ptr_index = 0
     pointer_specs = []
@@ -290,12 +304,28 @@ def _generate_riscv_guest_src(signature_items, kernel_name: str, packed_metadata
             if not use_ttadapter_abi:
                 extern_args.append(f"void *{var_name}")
                 call_args.append(var_name)
+            else:
+                setup_lines.append(f"  s64 {var_name}_elements = 0;")
+                setup_lines.append(
+                    f"""  if (metas[{arg_index}].size_bytes != 0) {{
+    expected_pointer_count++;
+    if ({var_name} == (void *)0)
+      sys_exit(11);
+    if (metas[{arg_index}].size_bytes % {pointer_specs[-1]["elem_bytes"]} != 0)
+      sys_exit(8);
+    {var_name}_elements = (s64)(metas[{arg_index}].size_bytes / {pointer_specs[-1]["elem_bytes"]});
+    active_tensor_count++;
+  }}"""
+                )
             ptr_index += 1
             continue
 
         c_type = _c_scalar_type(ty)
         var_name = f"arg{arg_index}"
-        extern_args.append(f"{c_type} {var_name}")
+        if use_ttadapter_abi:
+            scalar_extern_args.append(f"{c_type} {var_name}")
+        else:
+            extern_args.append(f"{c_type} {var_name}")
         if ty in ("fp32", "f32"):
             setup_lines.append(
                 f"  union {{ unsigned int u; float f; }} {var_name}_bits; {var_name}_bits.u = (unsigned int)metas[{arg_index}].value_bits; float {var_name} = {var_name}_bits.f;"
@@ -312,13 +342,32 @@ def _generate_riscv_guest_src(signature_items, kernel_name: str, packed_metadata
             setup_lines.append(
                 f"  {c_type} {var_name} = ({c_type})metas[{arg_index}].value_bits;"
             )
-        call_args.append(var_name)
+        if use_ttadapter_abi:
+            scalar_call_args.append(var_name)
+        else:
+            call_args.append(var_name)
 
     if use_ttadapter_abi:
-        if visible_tensor_args > len(pointer_specs):
+        if hidden_memref_args + len(pointer_specs) != total_memref_args:
             raise RuntimeError(
-                f"RISCV guest launcher expected {visible_tensor_args} visible tensor args, "
-                f"but only {len(pointer_specs)} pointer args are available"
+                "RISCV guest launcher could not reconcile TTAdapter memref metadata "
+                f"(total={total_memref_args}, hidden={hidden_memref_args}, pointers={len(pointer_specs)})"
+            )
+        if not pointer_arg_order:
+            pointer_arg_order = [spec["arg_index"] for spec in pointer_specs]
+        ordered_pointer_specs = []
+        pointer_specs_by_arg = {spec["arg_index"]: spec for spec in pointer_specs}
+        for arg_index in pointer_arg_order:
+            spec = pointer_specs_by_arg.get(arg_index)
+            if spec is None:
+                raise RuntimeError(
+                    f"RISCV guest launcher pointer order references unknown arg index {arg_index}"
+                )
+            ordered_pointer_specs.append(spec)
+        if len(ordered_pointer_specs) != len(pointer_specs):
+            raise RuntimeError(
+                "RISCV guest launcher pointer order does not cover every pointer argument "
+                f"(ordered={len(ordered_pointer_specs)}, pointers={len(pointer_specs)})"
             )
 
         for hidden_idx in range(hidden_memref_args):
@@ -333,20 +382,7 @@ def _generate_riscv_guest_src(signature_items, kernel_name: str, packed_metadata
             )
             call_args.extend(["(void *)0", "(void *)0", "0", "0", "1"])
 
-        active_tensor_lines = []
-        for tensor_idx, spec in enumerate(pointer_specs):
-            active_tensor_lines.append(
-                f"""  if (metas[{spec["arg_index"]}].size_bytes != 0 && {spec["var_name"]} != (void *)0) {{
-    if (metas[{spec["arg_index"]}].size_bytes % {spec["elem_bytes"]} != 0)
-      sys_exit(8);
-    active_tensor_ptrs[active_tensor_count] = {spec["var_name"]};
-    active_tensor_sizes[active_tensor_count] =
-        metas[{spec["arg_index"]}].size_bytes / {spec["elem_bytes"]};
-    active_tensor_count++;
-  }}"""
-            )
-            if tensor_idx >= visible_tensor_args:
-                continue
+        for tensor_idx, spec in enumerate(ordered_pointer_specs):
             extern_args.extend(
                 [
                     f"void *tensor{tensor_idx}_base",
@@ -358,13 +394,16 @@ def _generate_riscv_guest_src(signature_items, kernel_name: str, packed_metadata
             )
             call_args.extend(
                 [
-                    f"active_tensor_ptrs[{tensor_idx}]",
-                    f"active_tensor_ptrs[{tensor_idx}]",
+                    spec["var_name"],
+                    spec["var_name"],
                     "0",
-                    f"(s64)active_tensor_sizes[{tensor_idx}]",
+                    f"{spec['var_name']}_elements",
                     "1",
                 ]
             )
+
+        extern_args.extend(scalar_extern_args)
+        call_args.extend(scalar_call_args)
 
         extern_args.extend(
             [
@@ -376,7 +415,6 @@ def _generate_riscv_guest_src(signature_items, kernel_name: str, packed_metadata
                 "unsigned int program_id_z",
             ]
         )
-        active_tensor_setup = chr(10).join(active_tensor_lines)
         kernel_call = f"""  for (unsigned int program_id_z = 0; program_id_z < grid_z; ++program_id_z) {{
     for (unsigned int program_id_y = 0; program_id_y < grid_y; ++program_id_y) {{
       for (unsigned int program_id_x = 0; program_id_x < grid_x; ++program_id_x) {{
@@ -390,6 +428,7 @@ def _generate_riscv_guest_src(signature_items, kernel_name: str, packed_metadata
         trace_after_read = ""
         trace_after_grid = ""
         trace_after_tensor_setup = ""
+        memref_trace_block = ""
         if guest_trace_enabled:
             trace_helpers = """static ulong trace_cstr_len(const char *text) {
   ulong len = 0;
@@ -454,6 +493,41 @@ static void trace_s64(s64 value) {
             trace_after_tensor_setup = """  trace_literal("TRACE active-tensors=");
   trace_u64((ulong)active_tensor_count);
   trace_literal("\\n");
+"""
+            memref_trace_block = """  trace_literal("TRACE memrefCopy rank=");
+  trace_s64(rank);
+  trace_literal(" elem=");
+  trace_s64(elemSize);
+  trace_literal(" srcData=");
+  trace_u64((ulong)src->data);
+  trace_literal(" dstData=");
+  trace_u64((ulong)dst->data);
+  trace_literal(" srcOff=");
+  trace_s64(src->offset);
+  trace_literal(" dstOff=");
+  trace_s64(dst->offset);
+  trace_literal("\\n");
+  if (rank > 0) {
+    trace_literal("TRACE memrefCopy dim0=");
+    trace_s64(srcSizes[0]);
+    trace_literal("/");
+    trace_s64(srcStrides[0]);
+    trace_literal(" -> ");
+    trace_s64(dstSizes[0]);
+    trace_literal("/");
+    trace_s64(dstStrides[0]);
+    if (rank > 1) {
+      trace_literal(" dim1=");
+      trace_s64(srcSizes[1]);
+      trace_literal("/");
+      trace_s64(srcStrides[1]);
+      trace_literal(" -> ");
+      trace_s64(dstSizes[1]);
+      trace_literal("/");
+      trace_s64(dstStrides[1]);
+    }
+    trace_literal("\\n");
+  }
 """
         return f"""typedef unsigned long ulong;
 typedef unsigned long long u64;
@@ -580,6 +654,7 @@ void memrefCopy(s64 elemSize, struct unranked_memref_char *srcArg,
   s64 *dstSizes =
       (s64 *)((char *)dstArg->descriptor + sizeof(struct memref_descriptor_header));
   s64 *dstStrides = dstSizes + rank;
+{memref_trace_block}
 
   for (s64 axis = 0; axis < rank; ++axis)
     if (srcSizes[axis] == 0)
@@ -648,8 +723,7 @@ __attribute__((noreturn, used)) void triton_guest_start(ulong *entry_sp) {{
   ulong argc = entry_sp[0];
   char **argv = (char **)&entry_sp[1];
   struct arg_meta metas[{len(signature_items)}];
-  void *active_tensor_ptrs[{max(visible_tensor_args, 1)}];
-  u64 active_tensor_sizes[{max(visible_tensor_args, 1)}];
+  int expected_pointer_count = 0;
   int active_tensor_count = 0;
 
 {trace_after_argc}
@@ -671,9 +745,8 @@ __attribute__((noreturn, used)) void triton_guest_start(ulong *entry_sp) {{
   unsigned int grid_z = parse_u32(argv[4]);
 {trace_after_grid}
 {chr(10).join(setup_lines)}
-{active_tensor_setup}
 {trace_after_tensor_setup}
-  if (active_tensor_count != {visible_tensor_args})
+  if (active_tensor_count != expected_pointer_count)
     sys_exit(9);
 {kernel_call}
 {chr(10).join(save_lines)}
@@ -1036,7 +1109,7 @@ def _compile_riscv_guest_elf(asm_src: str, signature_items, packed_metadata):
     filename = f"{kernel_name}_riscv64_qemu_{launcher_version}.elf"
     cache_path = cache.get_file(filename)
     if cache_path is not None:
-        return cache_path
+        return _ensure_executable_guest_elf(cache_path)
 
     guest_src = _generate_riscv_guest_src(signature_items, kernel_name, packed_metadata)
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -1069,7 +1142,7 @@ def _compile_riscv_guest_elf(asm_src: str, signature_items, packed_metadata):
             disasm = subprocess.check_output([objdump_path, "-d", str(elf_path)], text=True)
             _emit_runtime_artifact(packed_metadata, "kernel.disasm", disasm, binary=False)
         with open(elf_path, "rb") as f:
-            return cache.put(f.read(), filename, binary=True)
+            return _ensure_executable_guest_elf(cache.put(f.read(), filename, binary=True))
 
 
 def _materialize_prebuilt_elf(elf_bytes: bytes, packed_metadata):
@@ -1077,9 +1150,9 @@ def _materialize_prebuilt_elf(elf_bytes: bytes, packed_metadata):
     filename = f"{packed_metadata['kernel_name']}_prebuilt_riscv64_qemu.elf"
     cache_path = cache.get_file(filename)
     if cache_path is not None:
-        return cache_path
+        return _ensure_executable_guest_elf(cache_path)
     _emit_runtime_artifact(packed_metadata, "kernel.elf", elf_bytes, binary=True)
-    return cache.put(elf_bytes, filename, binary=True)
+    return _ensure_executable_guest_elf(cache.put(elf_bytes, filename, binary=True))
 
 
 def _launch_single_riscv_partition(

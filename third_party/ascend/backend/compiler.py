@@ -173,19 +173,52 @@ def _record_riscv_qemu_launcher_abi(ttadapter: str, metadata: dict):
         trailing_launch_args = 6
 
     regular_args = args[:-trailing_launch_args] if trailing_launch_args else args
-    hidden_memrefs = 0
-    visible_tensors = 0
-    for arg in regular_args:
-        if ": memref<" not in arg:
-            continue
-        if "tt.tensor_kind" in arg:
-            visible_tensors += 1
-        else:
-            hidden_memrefs += 1
+    memref_args = [arg for arg in regular_args if ": memref<" in arg]
+    pointer_arg_items = [
+        (arg_index, ty)
+        for arg_index, ty in enumerate(metadata.get("signature", {}).values())
+        if isinstance(ty, str) and ty.startswith("*")
+    ]
+    pointer_arg_count = len(pointer_arg_items)
+    hidden_memrefs = max(0, len(memref_args) - pointer_arg_count)
+    visible_memref_args = memref_args[hidden_memrefs:]
+    remaining_pointer_items = list(pointer_arg_items)
+    pointer_arg_order = []
 
+    def _normalize_pointer_elem_type(elem_type: str) -> str:
+        return {
+            "f16": "fp16",
+            "f32": "fp32",
+            "f64": "fp64",
+        }.get(elem_type, elem_type)
+
+    for arg in visible_memref_args:
+        match = re.search(r"memref<\?x([^>,]+)", arg)
+        if match is None:
+            pointer_arg_order = []
+            break
+        elem_type = _normalize_pointer_elem_type(match.group(1))
+        match_idx = next(
+            (
+                item_idx
+                for item_idx, (_, pointer_ty) in enumerate(remaining_pointer_items)
+                if _normalize_pointer_elem_type(pointer_ty[1:]) == elem_type
+            ),
+            None,
+        )
+        if match_idx is None:
+            pointer_arg_order = []
+            break
+        pointer_arg_index, _ = remaining_pointer_items.pop(match_idx)
+        pointer_arg_order.append(pointer_arg_index)
+    if len(pointer_arg_order) != pointer_arg_count:
+        pointer_arg_order = []
+
+    metadata["qemu_total_memref_args"] = len(memref_args)
     metadata["qemu_hidden_memref_args"] = hidden_memrefs
-    metadata["qemu_visible_tensor_args"] = visible_tensors
-    metadata["qemu_scalar_args"] = len(regular_args) - hidden_memrefs - visible_tensors
+    metadata["qemu_visible_tensor_args"] = pointer_arg_count
+    metadata["qemu_pointer_arg_order"] = pointer_arg_order
+    metadata["qemu_scalar_args"] = len(regular_args) - len(memref_args)
     metadata["qemu_trailing_launch_args"] = trailing_launch_args
     metadata["qemu_launch_arg_layout"] = (
         "program_num_program_id" if trailing_launch_args == 6 else ""
@@ -538,12 +571,14 @@ def cpuasm_to_cpuelf(cpuasm: str, metadata, opt):
             "target_abi": getattr(opt, "target_abi", ""),
             "target_sysroot": getattr(opt, "target_sysroot", ""),
             "clang_march": "rv64gcv_zfh_zvl128b",
+            "qemu_total_memref_args": metadata.get("qemu_total_memref_args", 0),
             "qemu_hidden_memref_args": metadata.get("qemu_hidden_memref_args", 0),
+            "qemu_pointer_arg_order": metadata.get("qemu_pointer_arg_order", []),
             "qemu_visible_tensor_args": metadata.get("qemu_visible_tensor_args", 0),
             "qemu_scalar_args": metadata.get("qemu_scalar_args", 0),
             "qemu_trailing_launch_args": metadata.get("qemu_trailing_launch_args", 0),
             "qemu_launch_arg_layout": metadata.get("qemu_launch_arg_layout", ""),
-            "qemu_launcher_version": "ttadapter-abi-v1",
+            "qemu_launcher_version": "ttadapter-abi-v2",
         }
         guest_src = _generate_riscv_guest_src(
             signature_items, metadata["kernel_name"], packed_metadata
@@ -1406,12 +1441,14 @@ class AscendBackend(BaseBackend):
                 "arg_names": metadata.arg_names,
                 "emit_artifacts_dir": metadata.emit_artifacts_dir,
                 "clang_march": "rv64gcv_zfh_zvl128b",
+                "qemu_total_memref_args": getattr(metadata, "qemu_total_memref_args", 0),
                 "qemu_hidden_memref_args": getattr(metadata, "qemu_hidden_memref_args", 0),
+                "qemu_pointer_arg_order": getattr(metadata, "qemu_pointer_arg_order", []),
                 "qemu_visible_tensor_args": getattr(metadata, "qemu_visible_tensor_args", 0),
                 "qemu_scalar_args": getattr(metadata, "qemu_scalar_args", 0),
                 "qemu_trailing_launch_args": getattr(metadata, "qemu_trailing_launch_args", 0),
                 "qemu_launch_arg_layout": getattr(metadata, "qemu_launch_arg_layout", ""),
-                "qemu_launcher_version": "ttadapter-abi-v1",
+                "qemu_launcher_version": "ttadapter-abi-v2",
             }
         # collect necessary metadata to launch kernels
         # TORCHINDUCTOR_UNIQUE_KERNEL_NAMES=1 could set unique name.
