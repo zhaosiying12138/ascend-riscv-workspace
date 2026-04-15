@@ -1531,6 +1531,8 @@ class CPUOptions:
         env_qemu_executable = os.getenv("TRITON_QEMU_EXECUTABLE", "")
         env_qemu_cpu = os.getenv("TRITON_QEMU_CPU", "")
         env_qemu_sysroot = os.getenv("TRITON_QEMU_SYSROOT", "")
+        env_target_features = os.getenv("TRITON_CPU_TARGET_FEATURES", "")
+        env_target_features = os.getenv("TRITON_CPU_TARGET_FEATURES", "")
 
         if env_partition_workers:
             object.__setattr__(self, "qemu_partition_workers", int(env_partition_workers))
@@ -1550,6 +1552,10 @@ class CPUOptions:
             object.__setattr__(self, "qemu_cpu", env_qemu_cpu)
         if env_qemu_sysroot:
             object.__setattr__(self, "qemu_sysroot", env_qemu_sysroot)
+        if env_target_features:
+            object.__setattr__(self, "target_features", env_target_features)
+        if env_target_features:
+            object.__setattr__(self, "target_features", env_target_features)
 
         if self.qemu_partition_workers < 1:
             object.__setattr__(self, "qemu_partition_workers", 1)
