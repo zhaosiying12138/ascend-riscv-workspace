@@ -396,7 +396,7 @@ def _record_riscv_explicit_hivm_launcher_abi(ttadapter: str, hivm: str, metadata
     )
     metadata["qemu_trailing_launch_args"] = launch_arg_count
     metadata["qemu_launch_arg_layout"] = "explicit_hivm_grid_only"
-    metadata["qemu_launcher_version"] = "explicit-hivm-abi-v13"
+    metadata["qemu_launcher_version"] = "explicit-hivm-abi-v17"
 
 
 def make_ttir(mod, metadata, opt):

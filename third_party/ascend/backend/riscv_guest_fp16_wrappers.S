@@ -157,6 +157,20 @@ __extendhfsf2:
 .Lextendhfsf2_check_skip:
     li t4, 7
     bne t2, t4, .Lextendhfsf2_commit_resume
+    addi t6, s0, -0x500
+    beq s4, sp, .Lextendhfsf2_rebase_s4
+    beq s9, sp, .Lextendhfsf2_rebase_s9
+    j .Lextendhfsf2_disable_final_bypass
+.Lextendhfsf2_rebase_s4:
+    mv s4, t6
+    mv sp, t6
+.Lextendhfsf2_disable_final_bypass:
+    lla t1, traceEnableNextHeadStoreBypass
+    sw zero, 0(t1)
+    j .Lextendhfsf2_commit_resume
+.Lextendhfsf2_rebase_s9:
+    mv s9, t6
+    mv sp, t6
     lla t1, traceEnableNextHeadStoreBypass
     sw zero, 0(t1)
 .Lextendhfsf2_commit_resume:

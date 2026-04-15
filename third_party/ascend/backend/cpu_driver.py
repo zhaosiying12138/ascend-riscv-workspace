@@ -826,6 +826,21 @@ static void trace_byte_window(const char *label, const unsigned char *base, s64 
   asm volatile("mv %0, s4" : "=r"(liveS4));
   asm volatile("mv %0, s6" : "=r"(liveS6));
   asm volatile("mv %0, s7" : "=r"(liveS7));
+  if (size == 65600ul && callerRa == 0x15daaul) {
+    traceExpectNextHeadExtend = 1;
+    traceEnableNextHeadStoreBypass = 1;
+    traceNextHeadStoreBypassIndex = 0;
+    traceNextHeadMallocCallerRa = callerRa;
+    traceNextHeadMallocCallerFp = (ulong)callerFrame;
+    traceNextHeadMallocCallerSp = (ulong)callerSp;
+    trace_literal("TRACE next-head-direct-arm caller-ra=");
+    trace_hex_u64(callerRa);
+    trace_literal(" caller-fp=");
+    trace_hex_u64((ulong)callerFrame);
+    trace_literal(" caller-sp=");
+    trace_hex_u64((ulong)callerSp);
+    trace_literal("\\n");
+  }
   if (traceExpectDeallocPost && size == 65600ul) {
     char *liveBase = (char *)0;
     ulong liveSize = 0;

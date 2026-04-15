@@ -378,6 +378,12 @@ def test_riscv_guest_fp16_wrappers_use_register_moves():
     assert "bge t2, t4, .Lextendhfsf2_disable_bypass" in wrapper_src
     assert "sw a0, 0(t3)" in wrapper_src
     assert "addi t3, ra, 4" in wrapper_src
+    assert "addi t6, s0, -0x500" in wrapper_src
+    assert "beq s4, sp, .Lextendhfsf2_rebase_s4" in wrapper_src
+    assert "beq s9, sp, .Lextendhfsf2_rebase_s9" in wrapper_src
+    assert "mv s4, t6" in wrapper_src
+    assert "mv s9, t6" in wrapper_src
+    assert "mv sp, t6" in wrapper_src
     assert "call __triton_riscv_extendhfsf2_bits" not in wrapper_src
     assert "call __triton_trace_next_head_extendhfsf2" not in wrapper_src
     assert "call __triton_trace_next_head_post_bypass_extendhfsf2" not in wrapper_src
@@ -409,7 +415,7 @@ def test_no_zfh_guest_runner_uses_external_fp16_helpers():
         "qemu_scalar_args": 0,
         "qemu_trailing_launch_args": 3,
         "qemu_launch_arg_layout": "explicit_hivm_grid_only",
-        "qemu_launcher_version": "explicit-hivm-abi-v13",
+        "qemu_launcher_version": "explicit-hivm-abi-v17",
     }
 
     src = ascend_cpu_driver._generate_riscv_guest_src(
@@ -442,7 +448,7 @@ def test_explicit_guest_memref_copy_trace_reads_live_regs_and_rewrites_repaired_
         "qemu_scalar_args": 0,
         "qemu_trailing_launch_args": 3,
         "qemu_launch_arg_layout": "explicit_hivm_grid_only",
-        "qemu_launcher_version": "explicit-hivm-abi-v13",
+        "qemu_launcher_version": "explicit-hivm-abi-v17",
     }
 
     src = ascend_cpu_driver._generate_riscv_guest_src(
@@ -464,6 +470,8 @@ def test_explicit_guest_memref_copy_trace_reads_live_regs_and_rewrites_repaired_
     assert "traceTrackLaterNextHead = 1;" in src
     assert "traceEnableNextHeadStoreBypass = 1;" in src
     assert "traceNextHeadStoreBypassIndex = 0;" in src
+    assert "callerRa == 0x15daaul" in src
+    assert 'trace_literal("TRACE next-head-direct-arm caller-ra=");' in src
     assert "traceNextHeadPostBypassResumeRa = resumeRa;" in src
     assert "rewrittenLaterNextHeadRa = callerRa + 8ul;" in src
     assert "switch (idx) {" in src
