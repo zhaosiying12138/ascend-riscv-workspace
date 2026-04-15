@@ -175,10 +175,10 @@ void execution_engine::buildCPURunnerPipeline(
     affine::AffineVectorizeOptions vectorizeOptions;
     vectorizeOptions.vectorSizes = {getRiscvVectorizeWidth(options)};
     pm.addNestedPass<func::FuncOp>(affine::createAffineVectorize(vectorizeOptions));
-    // RISCV vector lowering leaves transfer ops behind unless they are
-    // scalarized before the SCF/LLVM tail.
+    // Keep rank-1 vector reductions intact while still lowering transfer ops
+    // before the SCF/LLVM tail.
     VectorTransferToSCFOptions vectorToSCFOptions;
-    vectorToSCFOptions.setTargetRank(0);
+    vectorToSCFOptions.setTargetRank(1);
     pm.addPass(createConvertVectorToSCFPass(vectorToSCFOptions));
   } else {
     pm.addPass(createConvertLinalgToLoopsPass());
