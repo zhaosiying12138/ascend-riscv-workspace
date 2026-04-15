@@ -132,6 +132,66 @@ def _emit_artifact(metadata, opt, name: str, content: Union[str, bytes]):
         out_path.write_text(content)
 
 
+def _split_top_level_args(arg_text: str):
+    parts = []
+    current = []
+    depth = {"(": 0, "[": 0, "{": 0, "<": 0}
+    open_to_close = {"(": ")", "[": "]", "{": "}", "<": ">"}
+    close_to_open = {value: key for key, value in open_to_close.items()}
+    for ch in arg_text:
+        if ch == "," and not any(depth.values()):
+            part = "".join(current).strip()
+            if part:
+                parts.append(part)
+            current = []
+            continue
+        current.append(ch)
+        if ch in open_to_close:
+            depth[ch] += 1
+        elif ch in close_to_open:
+            opener = close_to_open[ch]
+            if depth[opener] > 0:
+                depth[opener] -= 1
+    tail = "".join(current).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _record_riscv_qemu_launcher_abi(ttadapter: str, metadata: dict):
+    target_triple = metadata.get("target_triple", DEFAULT_RISCV_TARGET_TRIPLE)
+    if not target_triple.startswith("riscv64"):
+        return
+
+    match = re.search(r"func\.func\s+@\w+\((.*?)\)\s*attributes", ttadapter, re.S)
+    if match is None:
+        return
+
+    args = _split_top_level_args(match.group(1))
+    trailing_launch_args = 0
+    if len(args) >= 6 and all(re.search(r":\s*i32(?:\s|\{|$)", arg) for arg in args[-6:]):
+        trailing_launch_args = 6
+
+    regular_args = args[:-trailing_launch_args] if trailing_launch_args else args
+    hidden_memrefs = 0
+    visible_tensors = 0
+    for arg in regular_args:
+        if ": memref<" not in arg:
+            continue
+        if "tt.tensor_kind" in arg:
+            visible_tensors += 1
+        else:
+            hidden_memrefs += 1
+
+    metadata["qemu_hidden_memref_args"] = hidden_memrefs
+    metadata["qemu_visible_tensor_args"] = visible_tensors
+    metadata["qemu_scalar_args"] = len(regular_args) - hidden_memrefs - visible_tensors
+    metadata["qemu_trailing_launch_args"] = trailing_launch_args
+    metadata["qemu_launch_arg_layout"] = (
+        "program_num_program_id" if trailing_launch_args == 6 else ""
+    )
+
+
 def make_ttir(mod, metadata, opt):
     if "hash" not in metadata:
         metadata["hash"] = hashlib.sha256(f"{mod}-{metadata}".encode()).hexdigest()
@@ -262,6 +322,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=False):
         )
         pm.run(mod)
 
+        _record_riscv_qemu_launcher_abi(str(mod), metadata)
         if opt.debug:
             dump_manager = get_dump_manager(metadata["hash"])
             dump_manager.put(str(mod), "kernel.ttadapter.mlir", binary=False)
@@ -316,6 +377,7 @@ def linalg_to_llir(linalg: str, metadata, opt):
                 Path(llmlir_path).read_text(), "kernel.llir.mlir", binary=False
             )
         _emit_artifact(metadata, opt, "kernel.llir.mlir", Path(llmlir_path).read_text())
+        _emit_artifact(metadata, opt, "kernel.llvm.mlir", Path(llmlir_path).read_text())
 
         # LLVM-MLIR to LLVM-IR
         mlir_translate_path = _get_mlir_path("bin", "mlir-translate")
@@ -460,6 +522,7 @@ def cpuasm_to_cpuelf(cpuasm: str, metadata, opt):
     from triton.backends.ascend.cpu_driver import (
         _generate_riscv_guest_src,
         _get_clang_riscv_args,
+        _get_riscv_guest_link_args,
     )
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -469,19 +532,29 @@ def cpuasm_to_cpuelf(cpuasm: str, metadata, opt):
         elf_path = tmpdir / "kernel.elf"
         asm_src_path.write_text(cpuasm)
         signature_items = list(metadata["signature"].items())
-        guest_src = _generate_riscv_guest_src(signature_items, metadata["kernel_name"])
-        guest_src_path.write_text(guest_src)
         packed_metadata = {
             "hash": metadata["hash"],
             "emit_artifacts_dir": getattr(opt, "emit_artifacts_dir", ""),
             "target_abi": getattr(opt, "target_abi", ""),
+            "target_sysroot": getattr(opt, "target_sysroot", ""),
             "clang_march": "rv64gcv_zfh_zvl128b",
+            "qemu_hidden_memref_args": metadata.get("qemu_hidden_memref_args", 0),
+            "qemu_visible_tensor_args": metadata.get("qemu_visible_tensor_args", 0),
+            "qemu_scalar_args": metadata.get("qemu_scalar_args", 0),
+            "qemu_trailing_launch_args": metadata.get("qemu_trailing_launch_args", 0),
+            "qemu_launch_arg_layout": metadata.get("qemu_launch_arg_layout", ""),
+            "qemu_launcher_version": "ttadapter-abi-v1",
         }
+        guest_src = _generate_riscv_guest_src(
+            signature_items, metadata["kernel_name"], packed_metadata
+        )
+        guest_src_path.write_text(guest_src)
         clang_cmd = [
             _get_llvm_path("bin", "clang"),
             *_get_clang_riscv_args(packed_metadata),
             str(guest_src_path),
             str(asm_src_path),
+            *_get_riscv_guest_link_args(packed_metadata),
             "-o",
             str(elf_path),
         ]
@@ -1333,6 +1406,12 @@ class AscendBackend(BaseBackend):
                 "arg_names": metadata.arg_names,
                 "emit_artifacts_dir": metadata.emit_artifacts_dir,
                 "clang_march": "rv64gcv_zfh_zvl128b",
+                "qemu_hidden_memref_args": getattr(metadata, "qemu_hidden_memref_args", 0),
+                "qemu_visible_tensor_args": getattr(metadata, "qemu_visible_tensor_args", 0),
+                "qemu_scalar_args": getattr(metadata, "qemu_scalar_args", 0),
+                "qemu_trailing_launch_args": getattr(metadata, "qemu_trailing_launch_args", 0),
+                "qemu_launch_arg_layout": getattr(metadata, "qemu_launch_arg_layout", ""),
+                "qemu_launcher_version": "ttadapter-abi-v1",
             }
         # collect necessary metadata to launch kernels
         # TORCHINDUCTOR_UNIQUE_KERNEL_NAMES=1 could set unique name.
