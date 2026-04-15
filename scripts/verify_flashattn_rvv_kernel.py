@@ -31,6 +31,7 @@ SCALAR_HELPER_RE = re.compile(
     r"vfmv\.f\.s|vfmv\.s\.f|vfmv\.v\.f"
     r")\b"
 )
+VECTOR_STORE_OP_RE = re.compile(r"\b(?:vse\d+\.v|vs\d+r\.v)\b")
 VECTOR_STORE_RE = re.compile(r"\bvse\d+\.v\b")
 VECTOR_REG_RE = re.compile(r"\bv\d+\b")
 REDUCTION_EVENT_GAP = 10
@@ -91,14 +92,22 @@ def parse_instruction(text: str) -> dict | None:
     opcode = parts[0]
     operands_text = parts[1] if len(parts) > 1 else ""
     operands = [operand.strip() for operand in operands_text.split(",") if operand.strip()]
-    dest = operands[0] if operands and VECTOR_REG_RE.fullmatch(operands[0]) else ""
     vector_regs = VECTOR_REG_RE.findall(operands_text)
-    src_regs = vector_regs[1:] if dest else vector_regs
+    is_vector_store = bool(VECTOR_STORE_OP_RE.search(opcode))
+    written_reg = ""
+    stored_reg = ""
+    if vector_regs:
+        if is_vector_store:
+            stored_reg = vector_regs[0]
+        elif operands and VECTOR_REG_RE.fullmatch(operands[0]):
+            written_reg = operands[0]
+    read_regs = vector_regs if is_vector_store else vector_regs[1:] if written_reg else vector_regs
     return {
         "opcode": opcode,
         "operands": operands,
-        "dest": dest,
-        "src_regs": src_regs,
+        "written_reg": written_reg,
+        "stored_reg": stored_reg,
+        "read_regs": read_regs,
         "vector_regs": vector_regs,
     }
 
@@ -153,25 +162,35 @@ def classify_reduction_matches(lines: list[str], start_line: int) -> tuple[list[
         last_support_line = cluster_supports[-1]["line"] if cluster_supports else cluster_end_line
         context_end_line = min(last_support_line + POST_SUPPORT_SCALARIZE_RADIUS, start_line + len(lines) - 1)
         context_instructions = collect_instructions(lines, start_line, cluster_start_line, context_end_line)
-        downward_defs = {}
-        for instruction in context_instructions:
-            if not DOWNWARD_SLIDE_RE.search(instruction["opcode"]):
-                continue
-            if instruction["dest"]:
-                downward_defs.setdefault(instruction["dest"], []).append(instruction)
+        last_vector_defs = {}
         reduction_links = []
         for instruction in context_instructions:
             if not ACCUMULATION_RE.search(instruction["opcode"]):
+                if instruction["written_reg"]:
+                    last_vector_defs[instruction["written_reg"]] = {
+                        "line": instruction["line"],
+                        "kind": "downward-slide"
+                        if DOWNWARD_SLIDE_RE.search(instruction["opcode"])
+                        else "other",
+                        "opcode": instruction["opcode"],
+                    }
                 continue
             consumed = []
-            for source_reg in instruction["src_regs"]:
-                defs = [
-                    match["line"]
-                    for match in downward_defs.get(source_reg, [])
-                    if match["line"] < instruction["line"]
-                ]
-                if defs:
-                    consumed.append({"reg": source_reg, "slide_lines": defs})
+            for source_reg in instruction["read_regs"]:
+                last_def = last_vector_defs.get(source_reg)
+                if not last_def:
+                    continue
+                if last_def["kind"] != "downward-slide":
+                    continue
+                if last_def["line"] >= instruction["line"]:
+                    continue
+                consumed.append(
+                    {
+                        "reg": source_reg,
+                        "slide_lines": [last_def["line"]],
+                        "last_def_opcode": last_def["opcode"],
+                    }
+                )
             if consumed:
                 reduction_links.append(
                     {
@@ -180,6 +199,14 @@ def classify_reduction_matches(lines: list[str], start_line: int) -> tuple[list[
                         "consumed_slide_values": consumed,
                     }
                 )
+            if instruction["written_reg"]:
+                last_vector_defs[instruction["written_reg"]] = {
+                    "line": instruction["line"],
+                    "kind": "downward-slide"
+                    if DOWNWARD_SLIDE_RE.search(instruction["opcode"])
+                    else "other",
+                    "opcode": instruction["opcode"],
+                }
         first_reduction_link_line = reduction_links[0]["line"] if reduction_links else last_support_line
         helper_local_start = max(0, last_support_line - start_line + 1)
         helper_local_end = min(len(lines), helper_local_start + POST_SUPPORT_SCALARIZE_RADIUS)
@@ -192,9 +219,9 @@ def classify_reduction_matches(lines: list[str], start_line: int) -> tuple[list[
             instruction for instruction in context_instructions if instruction["line"] > first_reduction_link_line
         ]
         vector_store_hits = [
-            {"line": instruction["line"], "text": instruction["text"], "stored_reg": instruction["dest"]}
+            {"line": instruction["line"], "text": instruction["text"], "stored_reg": instruction["stored_reg"]}
             for instruction in post_reduction_instructions
-            if VECTOR_STORE_RE.search(instruction["opcode"]) and instruction["dest"]
+            if VECTOR_STORE_RE.search(instruction["opcode"]) and instruction["stored_reg"]
         ]
         candidate = {
             "kind": "slide-cluster",
