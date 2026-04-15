@@ -73,9 +73,45 @@ def min_dot_size(target: GPUTarget):
 
 DEFAULT_RISCV_TARGET_TRIPLE = "riscv64-unknown-linux-gnu"
 DEFAULT_RISCV_TARGET_CPU = "generic-rv64"
-DEFAULT_RISCV_TARGET_FEATURES = "+m,+a,+f,+d,+c,+v,+zfh,+zvl128b"
+DEFAULT_RISCV_TARGET_FEATURES = "+m,+a,+f,+d,+c,+v,+zvl128b"
 DEFAULT_RISCV_TARGET_ABI = "lp64d"
 DEFAULT_RISCV_DATA_LAYOUT = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
+
+
+def _riscv_march_from_target_features(target_features: str) -> str:
+    if not target_features:
+        return "rv64gcv_zvl128b"
+
+    enabled_features = {}
+    feature_order = []
+    for raw_feature in target_features.split(","):
+        feature = raw_feature.strip()
+        if not feature:
+            continue
+        sign = "+"
+        if feature[0] in "+-":
+            sign = feature[0]
+            feature = feature[1:]
+        if not feature:
+            continue
+        if feature not in enabled_features:
+            feature_order.append(feature)
+        enabled_features[feature] = sign != "-"
+
+    march = "rv64gc"
+    if enabled_features.get("v", False):
+        march += "v"
+
+    extra_extensions = []
+    for feature in feature_order:
+        if not enabled_features.get(feature, False):
+            continue
+        if feature in {"m", "a", "f", "d", "c", "v"}:
+            continue
+        extra_extensions.append(feature)
+    if extra_extensions:
+        march += "_" + "_".join(extra_extensions)
+    return march
 
 
 def _get_cpu_target_options(opt):
@@ -754,9 +790,12 @@ def cpuasm_to_cpuelf(cpuasm: str, metadata, opt):
         packed_metadata = {
             "hash": metadata["hash"],
             "emit_artifacts_dir": getattr(opt, "emit_artifacts_dir", ""),
+            "target_features": getattr(opt, "target_features", ""),
             "target_abi": getattr(opt, "target_abi", ""),
             "target_sysroot": getattr(opt, "target_sysroot", ""),
-            "clang_march": "rv64gcv_zfh_zvl128b",
+            "clang_march": _riscv_march_from_target_features(
+                getattr(opt, "target_features", "")
+            ),
             "qemu_total_memref_args": metadata.get("qemu_total_memref_args", 0),
             "qemu_hidden_memref_args": metadata.get("qemu_hidden_memref_args", 0),
             "qemu_pointer_arg_order": metadata.get("qemu_pointer_arg_order", []),
@@ -1640,7 +1679,9 @@ class AscendBackend(BaseBackend):
                 "qemu_partition_linkages_json": metadata.qemu_partition_linkages_json,
                 "arg_names": metadata.arg_names,
                 "emit_artifacts_dir": metadata.emit_artifacts_dir,
-                "clang_march": "rv64gcv_zfh_zvl128b",
+                "clang_march": _riscv_march_from_target_features(
+                    metadata.target_features
+                ),
                 "qemu_total_memref_args": getattr(metadata, "qemu_total_memref_args", 0),
                 "qemu_hidden_memref_args": getattr(metadata, "qemu_hidden_memref_args", 0),
                 "qemu_pointer_arg_order": getattr(metadata, "qemu_pointer_arg_order", []),

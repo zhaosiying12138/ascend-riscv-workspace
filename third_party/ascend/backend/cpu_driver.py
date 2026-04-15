@@ -46,8 +46,70 @@ def _normalize_asm_source(kernel):
     return kernel if isinstance(kernel, str) else kernel.decode("utf-8")
 
 
+def _riscv_march_from_target_features(target_features):
+    if not target_features:
+        return "rv64gcv_zvl128b"
+
+    enabled_features = {}
+    feature_order = []
+    for raw_feature in str(target_features).split(","):
+        feature = raw_feature.strip()
+        if not feature:
+            continue
+        sign = "+"
+        if feature[0] in "+-":
+            sign = feature[0]
+            feature = feature[1:]
+        if not feature:
+            continue
+        if feature not in enabled_features:
+            feature_order.append(feature)
+        enabled_features[feature] = sign != "-"
+
+    march = "rv64gc"
+    if enabled_features.get("v", False):
+        march += "v"
+
+    extra_extensions = []
+    for feature in feature_order:
+        if not enabled_features.get(feature, False):
+            continue
+        if feature in {"m", "a", "f", "d", "c", "v"}:
+            continue
+        extra_extensions.append(feature)
+    if extra_extensions:
+        march += "_" + "_".join(extra_extensions)
+    return march
+
+
+def _get_riscv_clang_march(packed_metadata):
+    march = packed_metadata.get("clang_march", "")
+    if march:
+        return march
+    return _riscv_march_from_target_features(packed_metadata.get("target_features", ""))
+
+
+def _riscv_guest_has_zfh(packed_metadata):
+    target_features = packed_metadata.get("target_features", "")
+    if target_features:
+        has_zfh = None
+        for raw_feature in str(target_features).split(","):
+            feature = raw_feature.strip()
+            if not feature:
+                continue
+            sign = "+"
+            if feature[0] in "+-":
+                sign = feature[0]
+                feature = feature[1:]
+            if feature == "zfh":
+                has_zfh = sign != "-"
+        if has_zfh is not None:
+            return has_zfh
+    return "_zfh" in f"_{_get_riscv_clang_march(packed_metadata)}"
+
+
 def _get_clang_riscv_args(packed_metadata):
-    march = packed_metadata.get("clang_march", "rv64gcv_zfh_zvl128b")
+    march = _get_riscv_clang_march(packed_metadata)
     args = [
         "--target=riscv64-unknown-linux-gnu",
         "-fuse-ld=lld",
@@ -522,6 +584,98 @@ static void trace_s64(s64 value) {
   trace_literal("\\n");
 """
 
+    soft_fp_half_helpers = ""
+    if not _riscv_guest_has_zfh(packed_metadata):
+        soft_fp_half_helpers = """typedef unsigned int u32;
+typedef int s32;
+
+static u32 round_shift_right(u32 value, unsigned shift) {
+  if (shift == 0)
+    return value;
+  u32 result = value >> shift;
+  u32 remainder = value & ((1u << shift) - 1u);
+  u32 halfway = 1u << (shift - 1u);
+  if (remainder > halfway || (remainder == halfway && (result & 1u)))
+    result += 1u;
+  return result;
+}
+
+u32 __extendhfsf2_bits_entry(u32 hbits) {
+  u32 sign = (hbits & 0x8000u) << 16;
+  u32 exp = (hbits >> 10) & 0x1fu;
+  u32 frac = hbits & 0x03ffu;
+  if (exp == 0) {
+    if (frac == 0)
+      return sign;
+    exp = 1;
+    while ((frac & 0x0400u) == 0) {
+      frac <<= 1;
+      exp -= 1;
+    }
+    frac &= 0x03ffu;
+    return sign | ((exp + (127u - 15u)) << 23) | (frac << 13);
+  }
+  if (exp == 0x1fu)
+    return sign | 0x7f800000u | (frac << 13);
+  return sign | ((exp + (127u - 15u)) << 23) | (frac << 13);
+}
+
+u32 __truncsfhf2_bits_entry(u32 fbits) {
+  u32 sign = (fbits >> 16) & 0x8000u;
+  u32 exp = (fbits >> 23) & 0xffu;
+  u32 frac = fbits & 0x7fffffu;
+  if (exp == 0xffu) {
+    if (frac == 0)
+      return sign | 0x7c00u;
+    u32 payload = frac >> 13;
+    if (payload == 0)
+      payload = 1;
+    return sign | 0x7c00u | payload;
+  }
+  s32 half_exp = (s32)exp - 127 + 15;
+  if (half_exp >= 31)
+    return sign | 0x7c00u;
+  if (half_exp <= 0) {
+    if (half_exp < -10)
+      return sign;
+    u32 mant = frac | 0x800000u;
+    u32 rounded = round_shift_right(mant, (unsigned)(14 - half_exp));
+    return sign | rounded;
+  }
+  u32 rounded = round_shift_right(frac, 13);
+  if (rounded == 0x400u) {
+    half_exp += 1;
+    rounded = 0;
+    if (half_exp >= 31)
+      return sign | 0x7c00u;
+  }
+  return sign | ((u32)half_exp << 10) | (rounded & 0x03ffu);
+}
+
+__asm__(
+".globl __extendhfsf2\\n"
+"__extendhfsf2:\\n"
+"  addi sp, sp, -16\\n"
+"  sd ra, 8(sp)\\n"
+"  fmv.x.w a0, fa0\\n"
+"  call __extendhfsf2_bits_entry\\n"
+"  fmv.w.x fa0, a0\\n"
+"  ld ra, 8(sp)\\n"
+"  addi sp, sp, 16\\n"
+"  ret\\n"
+".globl __truncsfhf2\\n"
+"__truncsfhf2:\\n"
+"  addi sp, sp, -16\\n"
+"  sd ra, 8(sp)\\n"
+"  fmv.x.w a0, fa0\\n"
+"  call __truncsfhf2_bits_entry\\n"
+"  fmv.w.x fa0, a0\\n"
+"  ld ra, 8(sp)\\n"
+"  addi sp, sp, 16\\n"
+"  ret\\n"
+);
+"""
+
     return f"""typedef unsigned long ulong;
 typedef unsigned long long u64;
 typedef long s64;
@@ -559,6 +713,7 @@ static s64 sys_write(s64 fd, const void *buf, ulong count) {{
   return syscall6(64, fd, (s64)buf, count, 0, 0, 0);
 }}
 {trace_helpers}
+{soft_fp_half_helpers}
 
 static void *sys_mmap(void *addr, ulong len, s64 prot, s64 flags, s64 fd, s64 off) {{
   return (void *)syscall6(222, (s64)addr, len, prot, flags, fd, off);
