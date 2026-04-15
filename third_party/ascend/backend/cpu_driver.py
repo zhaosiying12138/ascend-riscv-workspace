@@ -511,10 +511,14 @@ def _generate_riscv_explicit_hivm_guest_src(signature_items, kernel_name: str, p
     trace_after_read = ""
     trace_after_grid = ""
     trace_after_tensor_setup = ""
+    trace_after_tls_setup = ""
     trace_before_call = ""
     trace_after_call = ""
     trace_malloc_block = ""
     memref_trace_block = ""
+    memref_trace_ptr_block = ""
+    memref_trace_first_copy_block = ""
+    memref_trace_repair_block = ""
     if guest_trace_enabled:
         trace_helpers = """static ulong trace_cstr_len(const char *text) {
   ulong len = 0;
@@ -580,6 +584,10 @@ static void trace_s64(s64 value) {
   trace_u64((ulong)active_tensor_count);
   trace_literal("\\n");
 """
+        trace_after_tls_setup = """  trace_literal("TRACE fake-tp=");
+  trace_u64(fakeTp);
+  trace_literal("\\n");
+"""
         trace_before_call = """  trace_literal("TRACE before-kernel\\n");
 """
         trace_after_call = """  trace_literal("TRACE after-kernel\\n");
@@ -592,8 +600,12 @@ static void trace_s64(s64 value) {
   trace_s64(rank);
   trace_literal(" elem=");
   trace_s64(elemSize);
+  trace_literal(" srcBase=");
+  trace_u64((ulong)src->base_ptr);
   trace_literal(" srcData=");
   trace_u64((ulong)src->data);
+  trace_literal(" dstBase=");
+  trace_u64((ulong)dst->base_ptr);
   trace_literal(" dstData=");
   trace_u64((ulong)dst->data);
   trace_literal(" srcOff=");
@@ -601,6 +613,48 @@ static void trace_s64(s64 value) {
   trace_literal(" dstOff=");
   trace_s64(dst->offset);
   trace_literal("\\n");
+  for (s64 axis = 0; axis < rank; ++axis) {
+    trace_literal("TRACE memrefCopy axis=");
+    trace_s64(axis);
+    trace_literal(" src=");
+    trace_s64(srcSizes[axis]);
+    trace_literal("/");
+    trace_s64(srcStrides[axis]);
+    trace_literal(" dst=");
+    trace_s64(dstSizes[axis]);
+    trace_literal("/");
+    trace_s64(dstStrides[axis]);
+    trace_literal("\\n");
+  }
+"""
+        memref_trace_ptr_block = """  trace_literal("TRACE memrefCopy ptrs srcPtr=");
+  trace_u64((ulong)srcPtr);
+  trace_literal(" dstPtr=");
+  trace_u64((ulong)dstPtr);
+  trace_literal("\\n");
+"""
+        memref_trace_first_copy_block = """    if (readIndex == 0 && writeIndex == 0) {
+      trace_literal("TRACE memrefCopy copy0 src=");
+      trace_u64((ulong)(srcPtr + readIndex));
+      trace_literal(" dst=");
+      trace_u64((ulong)(dstPtr + writeIndex));
+      trace_literal(" bytes=");
+  trace_s64(elemSize);
+  trace_literal("\\n");
+    }
+"""
+        memref_trace_repair_block = """  if (repairDstStrides) {
+    trace_literal("TRACE memrefCopy repaired-dst-strides");
+    for (s64 axis = 0; axis < rank; ++axis) {
+      trace_literal(" axis=");
+      trace_s64(axis);
+      trace_literal(" dst=");
+      trace_s64(dstSizes[axis]);
+      trace_literal("/");
+      trace_s64(effectiveDstStrides[axis]);
+    }
+    trace_literal("\\n");
+  }
 """
 
     soft_fp_half_helpers = ""
@@ -781,6 +835,13 @@ static void *alloc_rw_buffer(ulong size) {{
   return sys_mmap((void *)0, size, 0x1 | 0x2, 0x02 | 0x20, -1, 0);
 }}
 
+static void install_fake_tls(void) {{
+  void *tlsBuf = alloc_rw_buffer(65536);
+  ulong fakeTp = (ulong)tlsBuf + 32768;
+  asm volatile("mv tp, %0" : : "r"(fakeTp) : "memory");
+{trace_after_tls_setup}
+}}
+
 void *malloc(ulong size) {{
 {trace_malloc_block}
   return alloc_rw_buffer(size);
@@ -830,10 +891,40 @@ void memrefCopy(s64 elemSize, struct unranked_memref_char *srcArg,
 
   char *srcPtr = src->data + src->offset * elemSize;
   char *dstPtr = dst->data + dst->offset * elemSize;
+{memref_trace_ptr_block}
   if (rank == 0) {{
     memcpy(dstPtr, srcPtr, (ulong)elemSize);
     return;
   }}
+
+  s64 repairedDstStrides[rank];
+  s64 *effectiveDstStrides = dstStrides;
+  s64 totalDstElements = 1;
+  int repairDstStrides = 0;
+  for (s64 axis = 0; axis < rank; ++axis)
+    totalDstElements *= dstSizes[axis];
+  s64 runningStride = 1;
+  for (s64 axis = rank - 1;; --axis) {{
+    repairedDstStrides[axis] = runningStride;
+    runningStride *= dstSizes[axis];
+    if (axis == 0)
+      break;
+  }}
+  for (s64 axis = 0; axis < rank; ++axis) {{
+    if (dstStrides[axis] <= 0 ||
+        (dst->offset == 0 && totalDstElements > 0 && dstStrides[axis] > totalDstElements) ||
+        (dst->offset == 0 && axis + 1 < rank && repairedDstStrides[axis] > 0 &&
+         dstStrides[axis] >= repairedDstStrides[axis] * 2)) {{
+      repairDstStrides = 1;
+      break;
+    }}
+  }}
+  if (!repairDstStrides && dst->offset == 0 && dstStrides[rank - 1] != 1)
+    repairDstStrides = 1;
+  if (repairDstStrides) {{
+    effectiveDstStrides = repairedDstStrides;
+  }}
+{memref_trace_repair_block}
 
   s64 indices[rank];
   s64 srcStrideBytes[rank];
@@ -841,12 +932,13 @@ void memrefCopy(s64 elemSize, struct unranked_memref_char *srcArg,
   for (s64 axis = 0; axis < rank; ++axis) {{
     indices[axis] = 0;
     srcStrideBytes[axis] = srcStrides[axis] * elemSize;
-    dstStrideBytes[axis] = dstStrides[axis] * elemSize;
+    dstStrideBytes[axis] = effectiveDstStrides[axis] * elemSize;
   }}
 
   s64 readIndex = 0;
   s64 writeIndex = 0;
   for (;;) {{
+{memref_trace_first_copy_block}
     memcpy(dstPtr + writeIndex, srcPtr + readIndex, (ulong)elemSize);
     for (s64 axis = rank - 1;; --axis) {{
       s64 newIndex = ++indices[axis];
@@ -913,6 +1005,7 @@ __attribute__((noreturn, used)) void triton_guest_start(ulong *entry_sp) {{
 {trace_after_grid}
 {chr(10).join(setup_lines)}
 {trace_after_tensor_setup}
+  install_fake_tls();
 {trace_before_call}
 {kernel_call}
 {trace_after_call}
@@ -1371,13 +1464,42 @@ void memrefCopy(s64 elemSize, struct unranked_memref_char *srcArg,
     return;
   }}
 
+  s64 repairedDstStrides[rank];
+  s64 *effectiveDstStrides = dstStrides;
+  s64 totalDstElements = 1;
+  int repairDstStrides = 0;
+  for (s64 axis = 0; axis < rank; ++axis)
+    totalDstElements *= dstSizes[axis];
+  s64 runningStride = 1;
+  for (s64 axis = rank - 1;; --axis) {{
+    repairedDstStrides[axis] = runningStride;
+    runningStride *= dstSizes[axis];
+    if (axis == 0)
+      break;
+  }}
+  for (s64 axis = 0; axis < rank; ++axis) {{
+    if (dstStrides[axis] <= 0 ||
+        (dst->offset == 0 && totalDstElements > 0 && dstStrides[axis] > totalDstElements) ||
+        (dst->offset == 0 && axis + 1 < rank && repairedDstStrides[axis] > 0 &&
+         dstStrides[axis] >= repairedDstStrides[axis] * 2)) {{
+      repairDstStrides = 1;
+      break;
+    }}
+  }}
+  if (!repairDstStrides && dst->offset == 0 && dstStrides[rank - 1] != 1)
+    repairDstStrides = 1;
+  if (repairDstStrides) {{
+    effectiveDstStrides = repairedDstStrides;
+  }}
+{memref_trace_repair_block}
+
   s64 indices[rank];
   s64 srcStrideBytes[rank];
   s64 dstStrideBytes[rank];
   for (s64 axis = 0; axis < rank; ++axis) {{
     indices[axis] = 0;
     srcStrideBytes[axis] = srcStrides[axis] * elemSize;
-    dstStrideBytes[axis] = dstStrides[axis] * elemSize;
+    dstStrideBytes[axis] = effectiveDstStrides[axis] * elemSize;
   }}
 
   s64 readIndex = 0;
