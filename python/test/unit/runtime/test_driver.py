@@ -348,7 +348,6 @@ def test_riscv_guest_helper_sources_gate_on_zfh():
     no_zfh = {"target_features": "+m,+a,+f,+d,+c,+v,+zvl512b"}
     helpers = ascend_cpu_driver._get_riscv_guest_helper_sources(no_zfh)
     assert [p.name for p in helpers] == [
-        "riscv_guest_extendhfsf2_bits.c",
         "riscv_guest_truncsfhf2_bits.c",
         "riscv_guest_fp16_wrappers.S",
     ]
@@ -361,24 +360,35 @@ def test_riscv_guest_fp16_wrappers_use_register_moves():
     from triton.backends.ascend import cpu_driver as ascend_cpu_driver
 
     no_zfh = {"target_features": "+m,+a,+f,+d,+c,+v,+zvl512b"}
-    wrapper_src = ascend_cpu_driver._get_riscv_guest_helper_sources(no_zfh)[2].read_text()
+    wrapper_src = ascend_cpu_driver._get_riscv_guest_helper_sources(no_zfh)[1].read_text()
+    extend_section = wrapper_src.split("__extendhfsf2:\n", 1)[1].split(
+        "\n    .size __extendhfsf2", 1
+    )[0]
 
     assert "fmv.x.w a0, fa0" in wrapper_src
     assert "fmv.w.x fa0, a0" in wrapper_src
     assert "fsw fa0" not in wrapper_src
     assert "flw fa0" not in wrapper_src
-    assert "lla t1, traceExpectNextHeadExtend" in wrapper_src
+    assert ".globl __triton_riscv_extendhfsf2_bits" in wrapper_src
     assert "lla t1, traceExpectNextHeadPostBypassExtend" in wrapper_src
-    assert "mv a7, s4" in wrapper_src
-    assert "call __triton_trace_next_head_extendhfsf2" in wrapper_src
-    assert "call __triton_trace_next_head_post_bypass_extendhfsf2" in wrapper_src
     assert ".extern traceEnableNextHeadStoreBypass" in wrapper_src
     assert ".extern traceNextHeadStoreBypassIndex" in wrapper_src
     assert ".extern traceNextHeadPostBypassResumeRa" in wrapper_src
     assert "call __triton_maybe_bypass_next_head_extend_store" not in wrapper_src
     assert "bge t2, t4, .Lextendhfsf2_disable_bypass" in wrapper_src
-    assert "sw t0, 0(t3)" in wrapper_src
-    assert "sd t3, 8(sp)" in wrapper_src
+    assert "sw a0, 0(t3)" in wrapper_src
+    assert "addi t3, ra, 4" in wrapper_src
+    assert "call __triton_riscv_extendhfsf2_bits" not in wrapper_src
+    assert "call __triton_trace_next_head_extendhfsf2" not in wrapper_src
+    assert "call __triton_trace_next_head_post_bypass_extendhfsf2" not in wrapper_src
+    assert "addi sp, sp, -16" not in extend_section
+    assert "sd ra, 8(sp)" not in extend_section
+    assert "sd t3, 8(sp)" not in extend_section
+    assert "sw t0, -0xb4(s0)" not in extend_section
+    assert "sw t0, -0xac(s0)" not in extend_section
+    assert "sw t0, -0xa4(s0)" not in extend_section
+    assert "addi t3, t3, 0x24" not in extend_section
+    assert "addi t3, t3, 0xcc" not in wrapper_src
 
 
 def test_no_zfh_guest_runner_uses_external_fp16_helpers():
@@ -399,7 +409,7 @@ def test_no_zfh_guest_runner_uses_external_fp16_helpers():
         "qemu_scalar_args": 0,
         "qemu_trailing_launch_args": 3,
         "qemu_launch_arg_layout": "explicit_hivm_grid_only",
-        "qemu_launcher_version": "explicit-hivm-abi-v10",
+        "qemu_launcher_version": "explicit-hivm-abi-v13",
     }
 
     src = ascend_cpu_driver._generate_riscv_guest_src(
@@ -432,7 +442,7 @@ def test_explicit_guest_memref_copy_trace_reads_live_regs_and_rewrites_repaired_
         "qemu_scalar_args": 0,
         "qemu_trailing_launch_args": 3,
         "qemu_launch_arg_layout": "explicit_hivm_grid_only",
-        "qemu_launcher_version": "explicit-hivm-abi-v8",
+        "qemu_launcher_version": "explicit-hivm-abi-v13",
     }
 
     src = ascend_cpu_driver._generate_riscv_guest_src(
@@ -461,7 +471,11 @@ def test_explicit_guest_memref_copy_trace_reads_live_regs_and_rewrites_repaired_
     assert "slotOffset = -0xc0;" in src
     assert "slotOffset = -0xa4;" in src
     assert "resumeRa = callerRa + 4ul;" in src
-    assert "resumeRa = callerRa + 0xccul;" in src
+    assert "resumeRa = callerRa + 0x28ul;" not in src
+    assert "*(unsigned int *)((char *)liveFp - 0xb4) = (unsigned int)bits;" not in src
+    assert "*(unsigned int *)((char *)liveFp - 0xac) = (unsigned int)bits;" not in src
+    assert "*(unsigned int *)((char *)liveFp - 0xa4) = (unsigned int)bits;" not in src
+    assert "resumeRa = callerRa + 0xccul;" not in src
     assert 'trace_literal("TRACE next-head-malloc-rewrite caller-ra=");' in src
     assert "ulong mapSize = size == 0 ? 1 : size;" in src
 

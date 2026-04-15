@@ -166,7 +166,6 @@ def _get_riscv_guest_helper_sources(packed_metadata):
         return []
     backend_dir = Path(__file__).resolve().parent
     return [
-        backend_dir / "riscv_guest_extendhfsf2_bits.c",
         backend_dir / "riscv_guest_truncsfhf2_bits.c",
         backend_dir / "riscv_guest_fp16_wrappers.S",
     ]
@@ -1208,10 +1207,8 @@ __attribute__((used, noinline)) ulong __triton_maybe_bypass_next_head_extend_sto
     traceExpectNextHeadPostBypassExtend = 1;
     traceNextHeadPostBypassResumeRa = resumeRa;
   }
-  if (idx == 7) {
-    resumeRa = callerRa + 0xccul;
+  if (idx == 7)
     traceEnableNextHeadStoreBypass = 0;
-  }
   *(unsigned int *)((char *)liveFp + slotOffset) = (unsigned int)bits;
   return resumeRa;
 }

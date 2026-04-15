@@ -6,46 +6,99 @@
     .extern traceNextHeadPostBypassResumeRa
     .extern __triton_trace_next_head_extendhfsf2
     .extern __triton_trace_next_head_post_bypass_extendhfsf2
+    .globl __triton_riscv_extendhfsf2_bits
+    .type __triton_riscv_extendhfsf2_bits,@function
+__triton_riscv_extendhfsf2_bits:
+    srli t0, a0, 15
+    slli t0, t0, 31
+    srli t1, a0, 10
+    andi t1, t1, 0x1f
+    andi t2, a0, 0x3ff
+    beqz t1, .Lextend_bits_exp_zero
+    li t3, 31
+    beq t1, t3, .Lextend_bits_exp_ff
+    addi t1, t1, 112
+    slli t1, t1, 23
+    slli t2, t2, 13
+    or a0, t0, t1
+    or a0, a0, t2
+    ret
+.Lextend_bits_exp_zero:
+    beqz t2, .Lextend_bits_return_sign
+    li t1, 1
+.Lextend_bits_norm_loop:
+    li t3, 0x400
+    and t4, t2, t3
+    bnez t4, .Lextend_bits_norm_done
+    slli t2, t2, 1
+    addiw t1, t1, -1
+    j .Lextend_bits_norm_loop
+.Lextend_bits_norm_done:
+    andi t2, t2, 0x3ff
+    addi t1, t1, 112
+    slli t1, t1, 23
+    slli t2, t2, 13
+    or a0, t0, t1
+    or a0, a0, t2
+    ret
+.Lextend_bits_exp_ff:
+    slli t2, t2, 13
+    li t1, 0x7f800000
+    or a0, t0, t1
+    or a0, a0, t2
+    ret
+.Lextend_bits_return_sign:
+    mv a0, t0
+    ret
+    .size __triton_riscv_extendhfsf2_bits, .-__triton_riscv_extendhfsf2_bits
+
     .globl __extendhfsf2
     .type __extendhfsf2,@function
 __extendhfsf2:
-    addi sp, sp, -16
-    sd ra, 8(sp)
-    mv t3, t0
     fmv.x.w t0, fa0
-    sd t0, 0(sp)
-    lla t1, traceExpectNextHeadExtend
-    lw t2, 0(t1)
-    bnez t2, .Lextendhfsf2_trace_first
-    lla t1, traceExpectNextHeadPostBypassExtend
-    lw t2, 0(t1)
-    beqz t2, .Lextendhfsf2_convert
-    mv a0, ra
-    mv a1, s0
-    mv a2, s11
-    mv a3, s2
-    mv a4, s6
-    mv a5, s7
-    mv a6, t3
-    mv a7, s4
-    call __triton_trace_next_head_post_bypass_extendhfsf2
-    j .Lextendhfsf2_convert
-.Lextendhfsf2_trace_first:
-    mv a0, ra
-    mv a1, s0
-    mv a2, s11
-    mv a3, s2
-    mv a4, s6
-    mv a5, s7
-    mv a6, t3
-    mv a7, s4
-    call __triton_trace_next_head_extendhfsf2
-.Lextendhfsf2_convert:
-    ld a0, 0(sp)
-    slli a0, a0, 48
+    slli a0, t0, 48
     srli a0, a0, 48
-    call __triton_riscv_extendhfsf2_bits
-    sd a0, 0(sp)
+    srli t1, a0, 15
+    slli t1, t1, 31
+    srli t2, a0, 10
+    andi t2, t2, 0x1f
+    andi t3, a0, 0x3ff
+    beqz t2, .Lextendhfsf2_exp_zero
+    li t4, 31
+    beq t2, t4, .Lextendhfsf2_exp_ff
+    addi t2, t2, 112
+    slli t2, t2, 23
+    slli t3, t3, 13
+    or a0, t1, t2
+    or a0, a0, t3
+    j .Lextendhfsf2_maybe_rewrite
+.Lextendhfsf2_exp_zero:
+    beqz t3, .Lextendhfsf2_return_sign
+    li t2, 1
+.Lextendhfsf2_norm_loop:
+    li t4, 0x400
+    and t5, t3, t4
+    bnez t5, .Lextendhfsf2_norm_done
+    slli t3, t3, 1
+    addiw t2, t2, -1
+    j .Lextendhfsf2_norm_loop
+.Lextendhfsf2_norm_done:
+    andi t3, t3, 0x3ff
+    addi t2, t2, 112
+    slli t2, t2, 23
+    slli t3, t3, 13
+    or a0, t1, t2
+    or a0, a0, t3
+    j .Lextendhfsf2_maybe_rewrite
+.Lextendhfsf2_exp_ff:
+    slli t3, t3, 13
+    li t2, 0x7f800000
+    or a0, t1, t2
+    or a0, a0, t3
+    j .Lextendhfsf2_maybe_rewrite
+.Lextendhfsf2_return_sign:
+    mv a0, t1
+.Lextendhfsf2_maybe_rewrite:
     lla t1, traceEnableNextHeadStoreBypass
     lw t2, 0(t1)
     beqz t2, .Lextendhfsf2_no_rewrite
@@ -90,11 +143,10 @@ __extendhfsf2:
 .Lextendhfsf2_slot_m20:
     li t6, -0xac
 .Lextendhfsf2_store_bits:
-    ld t0, 0(sp)
     add t3, s0, t6
-    sw t0, 0(t3)
-    ld t3, 8(sp)
-    addi t3, t3, 4
+    sw a0, 0(t3)
+    addi t3, ra, 4
+.Lextendhfsf2_check_post_bypass_trace:
     li t4, 3
     bne t2, t4, .Lextendhfsf2_check_skip
     lla t1, traceExpectNextHeadPostBypassExtend
@@ -105,21 +157,16 @@ __extendhfsf2:
 .Lextendhfsf2_check_skip:
     li t4, 7
     bne t2, t4, .Lextendhfsf2_commit_resume
-    ld t3, 8(sp)
-    addi t3, t3, 0xcc
     lla t1, traceEnableNextHeadStoreBypass
     sw zero, 0(t1)
 .Lextendhfsf2_commit_resume:
-    sd t3, 8(sp)
+    mv ra, t3
     j .Lextendhfsf2_no_rewrite
 .Lextendhfsf2_disable_bypass:
     lla t1, traceEnableNextHeadStoreBypass
     sw zero, 0(t1)
 .Lextendhfsf2_no_rewrite:
-    ld a0, 0(sp)
     fmv.w.x fa0, a0
-    ld ra, 8(sp)
-    addi sp, sp, 16
     ret
     .size __extendhfsf2, .-__extendhfsf2
 
