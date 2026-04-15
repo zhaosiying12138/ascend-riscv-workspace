@@ -85,6 +85,9 @@ static void preProcess(OpPassManager &pm,
   }
   pm.addPass(createArithToHFusionConversionPass());
   pm.addPass(createMathToHFusionConversionPass());
+  // Convert straightforward elementwise linalg.generic ops before the
+  // Linalg-to-HFusion conversion pass marks generic ops illegal.
+  pm.nest<func::FuncOp>().addPass(createConvertGenericToNamedOpPass());
   pm.addPass(createLinalgToHFusionConversionPass());
   if (options.enableTritonKernelCompile) {
     pm.addPass(createSymbolDCEPass());

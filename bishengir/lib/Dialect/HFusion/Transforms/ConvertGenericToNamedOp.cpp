@@ -18,6 +18,7 @@
 #include "bishengir/Dialect/HFusion/IR/HFusion.h"
 #include "bishengir/Dialect/HFusion/Transforms/Passes.h"
 #include "bishengir/Dialect/Utils/Util.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -74,6 +75,8 @@ static const llvm::StringMap<UnaryFn> unaryMap = {
 static const llvm::StringMap<BinaryFn> binaryMap = {
     {"arith.andi", BinaryFn::vand},
     {"arith.ori", BinaryFn::vor},
+    {"arith.maxnumf", BinaryFn::maxnumf},
+    {"arith.minnumf", BinaryFn::minnumf},
     {"arith.maximumf", BinaryFn::maxf},
     {"arith.minimumf", BinaryFn::minf},
     {"arith.xori", BinaryFn::vxor}
@@ -247,6 +250,36 @@ static Operation *createNamedOp(linalg::GenericOp genericOp,
   return namedOp;
 }
 
+static Operation *createCastNamedOp(linalg::GenericOp genericOp,
+                                    PatternRewriter &rewriter) {
+  if (genericOp.getInputs().size() != 1 || genericOp.getOutputs().size() != 1)
+    return nullptr;
+  auto *bodyOp = getSingleComputeOp(genericOp);
+  if (!isa_and_nonnull<arith::TruncFOp>(bodyOp))
+    return nullptr;
+
+  auto loc = genericOp.getLoc();
+  auto inputElemType = getElementTypeOrSelf(genericOp.getInputs()[0].getType());
+  auto outputElemType =
+      getElementTypeOrSelf(genericOp.getOutputs()[0].getType());
+  if (!inputElemType.isF32())
+    return nullptr;
+  if (!outputElemType.isF16() && !outputElemType.isBF16() &&
+      !outputElemType.isF32())
+    return nullptr;
+
+  auto roundingAttr =
+      rewriter.getAttr<hfusion::RoundModeAttr>(hfusion::RoundMode::RINT);
+  auto modeAttr = rewriter.getNamedAttr(
+      hfusion::RoundModeAttr::getMnemonic(), roundingAttr);
+  auto castAttr =
+      rewriter.getAttr<hfusion::TypeFnAttr>(hfusion::TypeFn::cast_signed);
+  auto typeAttr = rewriter.getNamedAttr("cast", castAttr);
+  return rewriter.create<hfusion::CastOp>(
+      loc, ValueRange{genericOp.getInputs()[0]},
+      ValueRange{genericOp.getOutputs()[0]}, ArrayRef{modeAttr, typeAttr});
+}
+
 static bool atLeastOneComputeOp(linalg::GenericOp genericOp) {
   Block &body = genericOp.getRegion().front();
   auto yieldOp = dyn_cast<linalg::YieldOp>(body.getTerminator());
@@ -265,6 +298,10 @@ struct ConvertElemwiseLinalgGenericOps
     if (!linalg::isElementwise(op) || !atLeastOneComputeOp(op)) {
       return rewriter.notifyMatchFailure(
           op, "unsupport named structure for this generic type.");
+    }
+    if (Operation *castOp = createCastNamedOp(op, rewriter)) {
+      rewriter.replaceOp(op, castOp->getResults());
+      return success();
     }
     auto attr = getElemwiseFunAttr(op);
     if (!attr.has_value()) {

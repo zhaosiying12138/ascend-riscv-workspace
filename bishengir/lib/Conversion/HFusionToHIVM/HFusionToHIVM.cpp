@@ -1188,6 +1188,7 @@ public:
     if (failed(applyPartialConversion(getOperation(), target,
                                       std::move(patterns)))) {
       signalPassFailure();
+      return;
     }
 
     Operation *moduleOp = getOperation();
