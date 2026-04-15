@@ -1,6 +1,7 @@
 // REQUIRES: execution-engine
 // RUN: bishengir-opt --execution-engine-convert-hivm-to-upstream %s | FileCheck %s --check-prefix=CHECK-CONVERT
 // RUN: bishengir-opt --lower-for-cpu-runner-pipeline='wrapper-name= target-triple=riscv64-unknown-linux-gnu data-layout=e-m:e-p:64:64-i64:64-i128:128-n32:64-S128 target-cpu=generic-rv64 target-features=+m,+a,+f,+d,+c,+v,+zfh,+zvl128b target-abi=lp64d' %s | FileCheck %s --check-prefix=CHECK-LOWER
+// RUN: bishengir-opt --lower-for-cpu-runner-pipeline='wrapper-name= target-triple=riscv64-unknown-linux-gnu data-layout=e-m:e-p:64:64-i64:64-i128:128-n32:64-S128 target-cpu=generic-rv64 target-features=+m,+a,+f,+d,+c,+v,+zfh,+zvl128b target-abi=lp64d' %s | mlir-translate --allow-unregistered-dialect --mlir-to-llvmir | FileCheck %s --check-prefix=CHECK-LLVM
 
 func.func @triton_kernel_slice(%arg0: memref<?xf16>, %arg1: memref<?xf16>, %arg2: memref<?xf16>, %grid_x: i32, %grid_y: i32, %grid_z: i32) attributes {hacc.function_kind = #hacc.function_kind<HOST>, hacc.host_func_type = #hacc.host_func_type<host_entry>} {
   %true = arith.constant true
@@ -56,7 +57,10 @@ func.func @triton_kernel_slice(%arg0: memref<?xf16>, %arg1: memref<?xf16>, %arg2
 // CHECK-LOWER-SAME: llvm.data_layout = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
 // CHECK-LOWER-SAME: llvm.target_triple = "riscv64-unknown-linux-gnu"
 // CHECK-LOWER: llvm.func @triton_kernel_slice
-// CHECK-LOWER: llvm.func @triton_kernel_slice
-// CHECK-LOWER-SAME: passthrough = [["target-abi", "lp64d"]]
 // CHECK-LOWER-SAME: target_cpu = "generic-rv64"
 // CHECK-LOWER-SAME: target_features = #llvm.target_features<["+m", "+a", "+f", "+d", "+c", "+v", "+zfh", "+zvl128b"]>
+
+// CHECK-LLVM: target datalayout = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
+// CHECK-LLVM: target triple = "riscv64-unknown-linux-gnu"
+// CHECK-LLVM: define void @triton_kernel_slice(
+// CHECK-LLVM: attributes #1 = { "target-abi"="lp64d" "target-cpu"="generic-rv64" "target-features"="+m,+a,+f,+d,+c,+v,+zfh,+zvl128b" }

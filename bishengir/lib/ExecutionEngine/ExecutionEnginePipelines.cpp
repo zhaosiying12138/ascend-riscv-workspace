@@ -20,6 +20,7 @@
 #include "bishengir/ExecutionEngine/Passes.h"
 #include "bishengir/Transforms/Passes.h"
 #include "mlir/Conversion/Passes.h"
+#include "mlir/Conversion/VectorToSCF/VectorToSCF.h"
 #include "mlir/Dialect/Affine/Passes.h"
 #include "mlir/Dialect/Arith/Transforms/Passes.h"
 #include "mlir/Dialect/Bufferization/Pipelines/Passes.h"
@@ -148,6 +149,11 @@ void execution_engine::buildCPURunnerPipeline(
     affine::AffineVectorizeOptions vectorizeOptions;
     vectorizeOptions.vectorSizes = {128};
     pm.addNestedPass<func::FuncOp>(affine::createAffineVectorize(vectorizeOptions));
+    // RISCV vector lowering leaves transfer ops behind unless they are
+    // scalarized before the SCF/LLVM tail.
+    VectorTransferToSCFOptions vectorToSCFOptions;
+    vectorToSCFOptions.setTargetRank(0);
+    pm.addPass(createConvertVectorToSCFPass(vectorToSCFOptions));
   } else {
     pm.addPass(createConvertLinalgToLoopsPass());
   }
