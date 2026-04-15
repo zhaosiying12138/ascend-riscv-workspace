@@ -129,6 +129,11 @@ def main():
         action="store_true",
         help="Enable guest-side trace logging for QEMU public-path reruns",
     )
+    parser.add_argument(
+        "--target-features",
+        default="",
+        help="Optional RISC-V target feature override for the public CPU backend path",
+    )
     args = parser.parse_args()
 
     if not torch.cuda.is_available():
@@ -144,6 +149,7 @@ def main():
     set_partition_env("TRITON_QEMU_EXECUTABLE", args.qemu_executable)
     set_partition_env("TRITON_QEMU_CPU", args.qemu_cpu)
     set_partition_env("TRITON_QEMU_SYSROOT", args.qemu_sysroot)
+    set_partition_env("TRITON_CPU_TARGET_FEATURES", args.target_features)
     if args.guest_trace:
         os.environ["TRITON_QEMU_GUEST_TRACE"] = "1"
 
