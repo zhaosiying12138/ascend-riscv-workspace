@@ -121,6 +121,8 @@ def infer_vectorize_width(dtype, target_features: str):
 
 
 def choose_inner_block_size(dtype, block_size: int):
+    if block_size < 1:
+        raise ValueError(f"--block-size must be positive, got {block_size}")
     override = os.environ.get("TRITON_VECADD_BLOCK_SIZE_SUB", "").strip()
     if override:
         candidate = max(1, min(block_size, int(override)))
@@ -132,17 +134,31 @@ def choose_inner_block_size(dtype, block_size: int):
     max_tile_bytes = int(os.environ.get("TRITON_VECADD_MAX_TILE_BYTES", str(DEFAULT_VECADD_MAX_TILE_BYTES)))
     max_tile_elems = max(vector_width, max_tile_bytes // max(1, element_size))
     inner_block_size = min(block_size, max_tile_elems)
-    inner_block_size = max(vector_width, inner_block_size)
-    inner_block_size = (inner_block_size // vector_width) * vector_width
-    inner_block_size = floor_power_of_two(inner_block_size)
-    return max(1, min(block_size, inner_block_size))
+    return floor_power_of_two(max(1, inner_block_size))
 
 
-def load_case_metadata(case_dir: Path):
-    metadata_candidates = sorted(case_dir.glob("*/metadata.json"))
+def snapshot_case_metadata_paths(case_dir: Path):
+    if not case_dir.exists():
+        return set()
+    return {path.resolve() for path in case_dir.glob("*/metadata.json")}
+
+
+def get_current_case_metadata_path(case_dir: Path, previous_paths):
+    metadata_candidates = list(case_dir.glob("*/metadata.json"))
     if not metadata_candidates:
+        return None
+    previous_paths = {Path(path).resolve() for path in previous_paths}
+    fresh_candidates = [path for path in metadata_candidates if path.resolve() not in previous_paths]
+    if fresh_candidates:
+        metadata_candidates = fresh_candidates
+    return max(metadata_candidates, key=lambda path: (path.stat().st_mtime_ns, str(path)))
+
+
+def load_case_metadata(case_dir: Path, previous_paths):
+    metadata_path = get_current_case_metadata_path(case_dir, previous_paths)
+    if metadata_path is None:
         return {}
-    return json.loads(metadata_candidates[-1].read_text())
+    return json.loads(metadata_path.read_text())
 
 
 def get_reported_vectorize_width(metadata: dict, dtype):
@@ -152,7 +168,7 @@ def get_reported_vectorize_width(metadata: dict, dtype):
     return infer_vectorize_width(dtype, metadata.get("target_features", get_effective_target_features()))
 
 
-def run_case(case_dir: Path, size: int, block_size: int, num_blocks: int, num_stages: int):
+def run_case(case_dir: Path, size: int, block_size: int, num_blocks: int, num_stages: int, previous_metadata_paths):
     dtype_name = os.environ.get("TRITON_VECADD_DTYPE", "float16").strip().lower()
     dtype_map = {
         "float16": torch.float16,
@@ -182,7 +198,7 @@ def run_case(case_dir: Path, size: int, block_size: int, num_blocks: int, num_st
     max_abs_err = float((output - reference).abs().max().item())
     denom = torch.maximum(reference.abs(), torch.full_like(reference, 1e-6))
     max_rel_err = float(((output - reference).abs() / denom).max().item())
-    metadata = load_case_metadata(case_dir)
+    metadata = load_case_metadata(case_dir, previous_metadata_paths)
     result = {
         "size": size,
         "dtype": str(dtype),
@@ -203,7 +219,15 @@ def run_case(case_dir: Path, size: int, block_size: int, num_blocks: int, num_st
     return result
 
 
-def build_case_error(case_dir: Path, size: int, block_size: int, num_blocks: int, num_stages: int, error: Exception):
+def build_case_error(
+    case_dir: Path,
+    size: int,
+    block_size: int,
+    num_blocks: int,
+    num_stages: int,
+    error: Exception,
+    previous_metadata_paths,
+):
     dtype_name = os.environ.get("TRITON_VECADD_DTYPE", "float16").strip().lower()
     dtype_map = {
         "float16": torch.float16,
@@ -211,7 +235,7 @@ def build_case_error(case_dir: Path, size: int, block_size: int, num_blocks: int
     }
     dtype = dtype_map.get(dtype_name, torch.float16)
     inner_block_size = choose_inner_block_size(dtype, block_size)
-    metadata = load_case_metadata(case_dir)
+    metadata = load_case_metadata(case_dir, previous_metadata_paths)
     result = {
         "size": size,
         "dtype": str(dtype),
@@ -260,10 +284,26 @@ def main():
 
     artifact_root = Path(args.artifact_dir)
     case_dir = artifact_root / "case0"
+    previous_metadata_paths = snapshot_case_metadata_paths(case_dir)
     try:
-        result = run_case(case_dir, args.size, args.block_size, args.num_blocks, args.num_stages)
+        result = run_case(
+            case_dir,
+            args.size,
+            args.block_size,
+            args.num_blocks,
+            args.num_stages,
+            previous_metadata_paths,
+        )
     except Exception as error:
-        result = build_case_error(case_dir, args.size, args.block_size, args.num_blocks, args.num_stages, error)
+        result = build_case_error(
+            case_dir,
+            args.size,
+            args.block_size,
+            args.num_blocks,
+            args.num_stages,
+            error,
+            previous_metadata_paths,
+        )
 
     summary = {
         "completed_cases": 1 if result.get("completed") else 0,
