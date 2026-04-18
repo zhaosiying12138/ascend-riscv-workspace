@@ -66,6 +66,16 @@ def set_env_if_present(var_name: str, value: str):
         os.environ.pop(var_name, None)
 
 
+def is_power_of_two(value: int):
+    return value > 0 and (value & (value - 1)) == 0
+
+
+def floor_power_of_two(value: int):
+    if value < 1:
+        raise ValueError(f"Expected a positive integer, got {value}")
+    return 1 << (int(value).bit_length() - 1)
+
+
 def get_effective_target_features():
     return os.environ.get("TRITON_CPU_TARGET_FEATURES", "").strip() or DEFAULT_RISCV_TARGET_FEATURES
 
@@ -113,7 +123,8 @@ def infer_vectorize_width(dtype, target_features: str):
 def choose_inner_block_size(dtype, block_size: int):
     override = os.environ.get("TRITON_VECADD_BLOCK_SIZE_SUB", "").strip()
     if override:
-        return max(1, min(block_size, int(override)))
+        candidate = max(1, min(block_size, int(override)))
+        return floor_power_of_two(candidate)
 
     target_features = get_effective_target_features()
     vector_width = infer_vectorize_width(dtype, target_features)
@@ -123,7 +134,8 @@ def choose_inner_block_size(dtype, block_size: int):
     inner_block_size = min(block_size, max_tile_elems)
     inner_block_size = max(vector_width, inner_block_size)
     inner_block_size = (inner_block_size // vector_width) * vector_width
-    return max(vector_width, inner_block_size)
+    inner_block_size = floor_power_of_two(inner_block_size)
+    return max(1, min(block_size, inner_block_size))
 
 
 def load_case_metadata(case_dir: Path):
@@ -236,8 +248,8 @@ def main():
     if not torch.cuda.is_available():
         raise SystemExit("CUDA is required to drive the public Triton kernel entry point")
 
-    os.environ.setdefault("TRITON_ACTIVE_BACKEND", "ascend")
-    os.environ.setdefault("TRITON_CPU_BACKEND_ARCH", "riscv64-qemu")
+    os.environ["TRITON_ACTIVE_BACKEND"] = "ascend"
+    os.environ["TRITON_CPU_BACKEND_ARCH"] = "riscv64-qemu"
     set_env_if_present("TRITON_QEMU_EXECUTABLE", args.qemu_executable)
     set_env_if_present("TRITON_QEMU_CPU", args.qemu_cpu)
     set_env_if_present("TRITON_QEMU_SYSROOT", args.qemu_sysroot)

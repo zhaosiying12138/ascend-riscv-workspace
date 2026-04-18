@@ -62,6 +62,10 @@ def set_env_if_present(var_name: str, value: str):
         os.environ.pop(var_name, None)
 
 
+def is_power_of_two(value: int):
+    return value > 0 and (value & (value - 1)) == 0
+
+
 def run_case(case_dir: Path, rows: int, cols: int, block_size: int):
     dtype = torch.float32
     device = "cuda"
@@ -129,9 +133,11 @@ def main():
         raise SystemExit("CUDA is required to drive the public Triton kernel entry point")
     if args.block_size < args.cols:
         raise SystemExit("--block-size must be at least --cols")
+    if not is_power_of_two(args.block_size):
+        raise SystemExit("--block-size must be a positive power of two")
 
-    os.environ.setdefault("TRITON_ACTIVE_BACKEND", "ascend")
-    os.environ.setdefault("TRITON_CPU_BACKEND_ARCH", "riscv64-qemu")
+    os.environ["TRITON_ACTIVE_BACKEND"] = "ascend"
+    os.environ["TRITON_CPU_BACKEND_ARCH"] = "riscv64-qemu"
     set_env_if_present("TRITON_QEMU_EXECUTABLE", args.qemu_executable)
     set_env_if_present("TRITON_QEMU_CPU", args.qemu_cpu)
     set_env_if_present("TRITON_QEMU_SYSROOT", args.qemu_sysroot)
