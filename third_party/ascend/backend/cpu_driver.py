@@ -466,6 +466,39 @@ def _compute_partition_slice(dim_size: int, partition_id: int, partition_count: 
     return start, part_size
 
 
+def _contiguous_strides_for_shape(shape):
+    strides = [0] * len(shape)
+    running = 1
+    for axis in range(len(shape) - 1, -1, -1):
+        strides[axis] = running
+        running *= max(1, int(shape[axis]))
+    return strides
+
+
+def _rewrite_partition_head_axis_stride_scalars(
+    partition_args_by_id,
+    partition_id: int,
+    tensor_name: str,
+    sliced_shape,
+    scalar_arg_indices,
+):
+    stride_name_map = {
+        "q": {"stride_qb": 0, "stride_qh": 2, "stride_qm": 1},
+        "k": {"stride_kb": 0, "stride_kh": 2, "stride_kn": 1},
+        "v": {"stride_vb": 0, "stride_vh": 2, "stride_vn": 1},
+        "out": {"stride_ob": 0, "stride_oh": 2, "stride_om": 1},
+    }
+    lower_name = tensor_name.lower()
+    if lower_name not in stride_name_map:
+        return
+    contiguous_strides = _contiguous_strides_for_shape(list(sliced_shape))
+    for scalar_name, axis in stride_name_map[lower_name].items():
+        arg_index = scalar_arg_indices.get(scalar_name)
+        if arg_index is None or axis >= len(contiguous_strides):
+            continue
+        partition_args_by_id[partition_id][arg_index] = int(contiguous_strides[axis])
+
+
 def _resolve_partition_default_axis(packed_metadata):
     axis = _coerce_partition_non_negative_int(
         packed_metadata.get("qemu_partition_axis", 0),
@@ -558,6 +591,13 @@ def _build_partition_execution_plan(signature_items, args, packed_metadata, grid
         for partition_id in range(partition_count)
     }
     descriptor_map = _partition_arg_descriptor_map(packed_metadata)
+    scalar_arg_indices = {
+        str(desc.get("name", "")).lower(): int(desc["arg_index"])
+        for desc in packed_metadata.get("arg_descriptors", [])
+        if isinstance(desc, dict)
+        and desc.get("name") is not None
+        and desc.get("arg_index") is not None
+    }
     nheads_arg_index = next(
         (
             int(desc["arg_index"])
@@ -623,6 +663,13 @@ def _build_partition_execution_plan(signature_items, args, packed_metadata, grid
                 }
             )
             if partitions_head_dim:
+                _rewrite_partition_head_axis_stride_scalars(
+                    partition_args_by_id,
+                    partition_id,
+                    arg_name,
+                    list(sliced.shape),
+                    scalar_arg_indices,
+                )
                 local_nheads = int(sliced.shape[axis])
                 if "local_nheads" in worker_plan and worker_plan["local_nheads"] != local_nheads:
                     _raise_partition_rejection(

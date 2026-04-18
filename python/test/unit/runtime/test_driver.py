@@ -582,6 +582,98 @@ def test_partition_plan_uses_per_argument_axes_and_local_grid_y(monkeypatch, tmp
     assert all(call["local_nheads"] == 1 for call in launch_calls)
 
 
+def test_partition_plan_rewrites_head_axis_stride_scalars_for_contiguous_staging():
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    signature_items = [
+        ("Q", "*fp16"),
+        ("K", "*fp16"),
+        ("V", "*fp16"),
+        ("Out", "*fp16"),
+        ("Lse", "*fp32"),
+        ("TMP", "*fp32"),
+        ("stride_qb", "i32"),
+        ("stride_qh", "i32"),
+        ("stride_qm", "i32"),
+        ("stride_kb", "i32"),
+        ("stride_kh", "i32"),
+        ("stride_kn", "i32"),
+        ("stride_vb", "i32"),
+        ("stride_vh", "i32"),
+        ("stride_vn", "i32"),
+        ("stride_ob", "i32"),
+        ("stride_oh", "i32"),
+        ("stride_om", "i32"),
+        ("nheads", "i32"),
+    ]
+    packed_metadata = {
+        "qemu_partition_workers": 2,
+        "qemu_partition_axis": 0,
+        "qemu_partition_arg_names_json": json.dumps(["Q", "K", "V", "Out", "Lse", "TMP"]),
+        "arg_descriptors": [
+            {"arg_index": 0, "name": "Q", "kind": "tensor"},
+            {"arg_index": 1, "name": "K", "kind": "tensor"},
+            {"arg_index": 2, "name": "V", "kind": "tensor"},
+            {"arg_index": 3, "name": "Out", "kind": "tensor"},
+            {"arg_index": 4, "name": "Lse", "kind": "tensor"},
+            {"arg_index": 5, "name": "TMP", "kind": "tensor"},
+            {"arg_index": 6, "name": "stride_qb", "kind": "scalar"},
+            {"arg_index": 7, "name": "stride_qh", "kind": "scalar"},
+            {"arg_index": 8, "name": "stride_qm", "kind": "scalar"},
+            {"arg_index": 9, "name": "stride_kb", "kind": "scalar"},
+            {"arg_index": 10, "name": "stride_kh", "kind": "scalar"},
+            {"arg_index": 11, "name": "stride_kn", "kind": "scalar"},
+            {"arg_index": 12, "name": "stride_vb", "kind": "scalar"},
+            {"arg_index": 13, "name": "stride_vh", "kind": "scalar"},
+            {"arg_index": 14, "name": "stride_vn", "kind": "scalar"},
+            {"arg_index": 15, "name": "stride_ob", "kind": "scalar"},
+            {"arg_index": 16, "name": "stride_oh", "kind": "scalar"},
+            {"arg_index": 17, "name": "stride_om", "kind": "scalar"},
+            {"arg_index": 18, "name": "nheads", "kind": "scalar"},
+        ],
+    }
+
+    q, k, v, out, lse, tmp, _ = _make_partition_test_inputs()
+    args = [
+        q,
+        k,
+        v,
+        out,
+        lse,
+        tmp,
+        int(q.stride(0)),
+        int(q.stride(2)),
+        int(q.stride(1)),
+        int(k.stride(0)),
+        int(k.stride(2)),
+        int(k.stride(1)),
+        int(v.stride(0)),
+        int(v.stride(2)),
+        int(v.stride(1)),
+        int(out.stride(0)),
+        int(out.stride(2)),
+        int(out.stride(1)),
+        2,
+    ]
+
+    partition_args_by_id, partition_plan = ascend_cpu_driver._build_partition_execution_plan(
+        signature_items, args, packed_metadata, 1, 2, 1
+    )
+
+    assert partition_plan["workers"][0]["local_nheads"] == 1
+    assert partition_plan["workers"][1]["local_nheads"] == 1
+    assert partition_args_by_id[0][6:9] == [8192, 64, 64]
+    assert partition_args_by_id[0][9:12] == [8192, 64, 64]
+    assert partition_args_by_id[0][12:15] == [8192, 64, 64]
+    assert partition_args_by_id[0][15:18] == [8192, 64, 64]
+    assert partition_args_by_id[1][6:9] == [8192, 64, 64]
+    assert partition_args_by_id[1][9:12] == [8192, 64, 64]
+    assert partition_args_by_id[1][12:15] == [8192, 64, 64]
+    assert partition_args_by_id[1][15:18] == [8192, 64, 64]
+    assert partition_args_by_id[0][18] == 1
+    assert partition_args_by_id[1][18] == 1
+
+
 def test_partition_rejection_artifact_is_emitted_before_raise(monkeypatch, tmp_path):
     from triton.backends.ascend import cpu_driver as ascend_cpu_driver
 
