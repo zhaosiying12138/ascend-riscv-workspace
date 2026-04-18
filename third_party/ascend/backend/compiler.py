@@ -76,6 +76,7 @@ DEFAULT_RISCV_TARGET_CPU = "generic-rv64"
 DEFAULT_RISCV_TARGET_FEATURES = "+m,+a,+f,+d,+c,+v,+zvl128b,+zfh,+zvfh"
 DEFAULT_RISCV_TARGET_ABI = "lp64d"
 DEFAULT_RISCV_DATA_LAYOUT = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
+DEFAULT_RISCV_QEMU_STACK_SIZE = 32 * 1024 * 1024
 
 
 def _riscv_march_from_target_features(target_features: str) -> str:
@@ -1497,6 +1498,7 @@ class CPUOptions:
     qemu_executable: str = "qemu-riscv64"
     qemu_cpu: str = ""
     qemu_sysroot: str = ""
+    qemu_stack_size: int = 0
     qemu_partition_workers: int = 1
     qemu_partition_axis: int = 0
     qemu_partition_arg_indices_json: str = ""
@@ -1542,6 +1544,7 @@ class CPUOptions:
         env_qemu_executable = os.getenv("TRITON_QEMU_EXECUTABLE", "")
         env_qemu_cpu = os.getenv("TRITON_QEMU_CPU", "")
         env_qemu_sysroot = os.getenv("TRITON_QEMU_SYSROOT", "")
+        env_qemu_stack_size = os.getenv("TRITON_QEMU_STACK_SIZE", "")
         env_target_features = os.getenv("TRITON_CPU_TARGET_FEATURES", "")
         env_riscv_vectorize_width = os.getenv("TRITON_CPU_RISCV_VECTORIZE_WIDTH", "")
 
@@ -1563,6 +1566,8 @@ class CPUOptions:
             object.__setattr__(self, "qemu_cpu", env_qemu_cpu)
         if env_qemu_sysroot:
             object.__setattr__(self, "qemu_sysroot", env_qemu_sysroot)
+        if env_qemu_stack_size:
+            object.__setattr__(self, "qemu_stack_size", int(env_qemu_stack_size))
         if env_target_features:
             object.__setattr__(self, "target_features", env_target_features)
         if env_riscv_vectorize_width:
@@ -1586,6 +1591,8 @@ class CPUOptions:
                 object.__setattr__(self, "target_sysroot", "/usr/riscv64-linux-gnu")
             if not self.qemu_sysroot and os.path.isdir("/usr/riscv64-linux-gnu"):
                 object.__setattr__(self, "qemu_sysroot", "/usr/riscv64-linux-gnu")
+            if self.qemu_stack_size <= 0:
+                object.__setattr__(self, "qemu_stack_size", DEFAULT_RISCV_QEMU_STACK_SIZE)
             object.__setattr__(self, "binary_ext", "cpuelf")
 
     def hash(self):
@@ -1698,6 +1705,7 @@ class AscendBackend(BaseBackend):
                 "qemu_executable": metadata.qemu_executable,
                 "qemu_cpu": metadata.qemu_cpu,
                 "qemu_sysroot": metadata.qemu_sysroot,
+                "qemu_stack_size": metadata.qemu_stack_size,
                 "qemu_partition_workers": metadata.qemu_partition_workers,
                 "qemu_partition_axis": metadata.qemu_partition_axis,
                 "qemu_partition_arg_indices_json": metadata.qemu_partition_arg_indices_json,

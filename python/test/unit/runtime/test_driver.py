@@ -225,6 +225,17 @@ def test_hivm_handoff_forwards_riscv_target_options(monkeypatch, tmp_path):
     assert 'target_cpu = "generic-rv64"' in llvm_mlir
 
 
+def test_cpu_options_default_qemu_stack_size_for_riscv(monkeypatch):
+    from triton.backends.ascend import compiler as ascend_compiler
+
+    monkeypatch.setenv("TRITON_CPU_BACKEND_ARCH", "riscv64-qemu")
+    monkeypatch.delenv("TRITON_QEMU_STACK_SIZE", raising=False)
+
+    opt = ascend_compiler.CPUOptions()
+
+    assert opt.qemu_stack_size == 32 * 1024 * 1024
+
+
 def test_bishengir_opt_prefers_pinned_workspace_build(monkeypatch, tmp_path):
     from triton.backends.ascend import compiler as ascend_compiler
     from triton.backends.ascend import utils as ascend_utils
@@ -374,6 +385,20 @@ def test_guest_memref_copy_repair_fixes_overflowing_positive_stride():
 def test_guest_malloc_return_site_rewrite_matches_second_head_zero_fill_skip():
     from triton.backends.ascend import cpu_driver as ascend_cpu_driver
 
+    assert ascend_cpu_driver._guest_malloc_return_site_rewrite(32832, 0x1314C) == {
+        "caller_ra": 0x1314C,
+        "size": 32832,
+        "resume_ra": 0x131B8,
+        "raw_slot_offset": -472,
+        "aligned_slot_offset": -144,
+    }
+    assert ascend_cpu_driver._guest_malloc_return_site_rewrite(32832, 0x15BB2) == {
+        "caller_ra": 0x15BB2,
+        "size": 32832,
+        "resume_ra": 0x15C26,
+        "raw_slot_offset": -472,
+        "aligned_slot_offset": -144,
+    }
     assert ascend_cpu_driver._guest_malloc_return_site_rewrite(32832, 0x13BAC) == {
         "caller_ra": 0x13BAC,
         "size": 32832,
@@ -383,6 +408,79 @@ def test_guest_malloc_return_site_rewrite_matches_second_head_zero_fill_skip():
     }
     assert ascend_cpu_driver._guest_malloc_return_site_rewrite(65600, 0x13BAC) is None
     assert ascend_cpu_driver._guest_malloc_return_site_rewrite(32832, 0x13A94) is None
+
+
+def test_qemu_success_artifacts_require_explicit_opt_in(monkeypatch, tmp_path):
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    def fake_run(cmd, capture_output, text, env=None):
+        assert capture_output is True
+        assert text is True
+        return SimpleNamespace(returncode=0, stdout="guest-stdout", stderr="guest-stderr")
+
+    monkeypatch.setattr(ascend_cpu_driver.subprocess, "run", fake_run)
+
+    signature_items = [("a", "*fp16"), ("out", "*fp16")]
+    a = torch.arange(4, dtype=torch.float16)
+    out = torch.zeros_like(a)
+
+    disabled_metadata = {
+        "hash": "success-disabled",
+        "emit_artifacts_dir": str(tmp_path / "disabled"),
+        "qemu_executable": "fake-qemu",
+    }
+    monkeypatch.delenv("TRITON_QEMU_SAVE_SUCCESS_ARTIFACTS", raising=False)
+    ascend_cpu_driver._launch_single_riscv_partition(
+        "/tmp/fake.elf", signature_items, disabled_metadata, (a, out), 0, 1, 1, 1
+    )
+    disabled_artifact_dir = tmp_path / "disabled" / "success-disabled"
+    assert not (disabled_artifact_dir / "partition0_qemu_success_command.json").exists()
+
+    enabled_metadata = {
+        "hash": "success-enabled",
+        "emit_artifacts_dir": str(tmp_path / "enabled"),
+        "qemu_executable": "fake-qemu",
+    }
+    monkeypatch.setenv("TRITON_QEMU_SAVE_SUCCESS_ARTIFACTS", "1")
+    ascend_cpu_driver._launch_single_riscv_partition(
+        "/tmp/fake.elf", signature_items, enabled_metadata, (a, out), 0, 1, 1, 1
+    )
+    enabled_artifact_dir = tmp_path / "enabled" / "success-enabled"
+    assert (enabled_artifact_dir / "partition0_qemu_success_command.json").is_file()
+    assert (enabled_artifact_dir / "partition0_qemu_success_meta.bin").is_file()
+    assert (enabled_artifact_dir / "partition0_qemu_success_partition0_arg0.bin").is_file()
+    assert (enabled_artifact_dir / "partition0_qemu_success_partition0_arg1.bin").is_file()
+    assert (enabled_artifact_dir / "partition0_qemu_success_stdout.txt").read_text() == "guest-stdout"
+    assert (enabled_artifact_dir / "partition0_qemu_success_stderr.txt").read_text() == "guest-stderr"
+
+
+def test_qemu_launcher_sets_riscv_stack_size_when_metadata_requests_it(monkeypatch):
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    captured = {}
+
+    def fake_run(cmd, capture_output, text, env=None):
+        captured["cmd"] = cmd
+        captured["env"] = dict(env or {})
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(ascend_cpu_driver.subprocess, "run", fake_run)
+    monkeypatch.delenv("QEMU_STACK_SIZE", raising=False)
+
+    signature_items = [("a", "*fp16"), ("out", "*fp16")]
+    a = torch.arange(4, dtype=torch.float16)
+    out = torch.zeros_like(a)
+    metadata = {
+        "qemu_executable": "fake-qemu",
+        "qemu_stack_size": 33554432,
+    }
+
+    ascend_cpu_driver._launch_single_riscv_partition(
+        "/tmp/fake.elf", signature_items, metadata, (a, out), 0, 1, 1, 1
+    )
+
+    assert captured["cmd"][0] == "fake-qemu"
+    assert captured["env"]["QEMU_STACK_SIZE"] == "33554432"
 
 
 def _make_partition_test_metadata(
@@ -1037,6 +1135,84 @@ def test_llvm_path_falls_back_to_standalone_install(monkeypatch, tmp_path):
     assert ascend_utils._get_llvm_path("bin", "clang") == str(clang_tool)
 
 
+def _write_fake_executable(path: Path, contents: str = "#!/bin/sh\nexit 0\n"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(contents)
+    path.chmod(0o755)
+
+
+def _write_fake_llc(path: Path, version_output: str):
+    _write_fake_executable(
+        path,
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"--version\" ]; then\n"
+        "cat <<'EOF'\n"
+        f"{version_output}\n"
+        "EOF\n"
+        "fi\n",
+    )
+
+
+def test_llvm_path_prefers_pinned_riscv_capable_toolchain(monkeypatch, tmp_path):
+    from triton.backends.ascend import utils as ascend_utils
+
+    workspace_root = tmp_path / "workspace"
+    pinned_root = workspace_root / "install" / "llvm20-bishengir" / "bin"
+    standalone_root = workspace_root / "install" / "llvm20-standalone" / "bin"
+    pinned_clang = pinned_root / "clang"
+    standalone_clang = standalone_root / "clang"
+    _write_fake_llc(
+        pinned_root / "llc",
+        "Registered Targets:\n  riscv64 - 64-bit RISC-V\n  x86-64 - 64-bit X86\n",
+    )
+    _write_fake_executable(pinned_clang)
+    _write_fake_llc(
+        standalone_root / "llc",
+        "Registered Targets:\n  riscv64 - 64-bit RISC-V\n  x86-64 - 64-bit X86\n",
+    )
+    _write_fake_executable(standalone_clang)
+
+    fake_utils = workspace_root / "triton-ascend" / "third_party" / "ascend" / "backend" / "utils.py"
+    fake_utils.parent.mkdir(parents=True)
+    fake_utils.write_text("# test")
+
+    monkeypatch.setattr(ascend_utils, "__file__", str(fake_utils))
+    monkeypatch.delenv("LLVM_ROOT", raising=False)
+    monkeypatch.setenv("TRITON_CPU_BACKEND_ARCH", "riscv64-qemu")
+
+    assert ascend_utils._get_llvm_path("bin", "clang") == str(pinned_clang)
+
+
+def test_llvm_path_prefers_riscv_capable_standalone_toolchain(monkeypatch, tmp_path):
+    from triton.backends.ascend import utils as ascend_utils
+
+    workspace_root = tmp_path / "workspace"
+    pinned_root = workspace_root / "install" / "llvm20-bishengir" / "bin"
+    standalone_root = workspace_root / "install" / "llvm20-standalone" / "bin"
+    pinned_clang = pinned_root / "clang"
+    standalone_clang = standalone_root / "clang"
+    _write_fake_llc(
+        pinned_root / "llc",
+        "Registered Targets:\n  x86-64 - 64-bit X86\n",
+    )
+    _write_fake_executable(pinned_clang)
+    _write_fake_llc(
+        standalone_root / "llc",
+        "Registered Targets:\n  riscv64 - 64-bit RISC-V\n  x86-64 - 64-bit X86\n",
+    )
+    _write_fake_executable(standalone_clang)
+
+    fake_utils = workspace_root / "triton-ascend" / "third_party" / "ascend" / "backend" / "utils.py"
+    fake_utils.parent.mkdir(parents=True)
+    fake_utils.write_text("# test")
+
+    monkeypatch.setattr(ascend_utils, "__file__", str(fake_utils))
+    monkeypatch.delenv("LLVM_ROOT", raising=False)
+    monkeypatch.setenv("TRITON_CPU_BACKEND_ARCH", "riscv64-qemu")
+
+    assert ascend_utils._get_llvm_path("bin", "clang") == str(standalone_clang)
+
+
 def test_llvm_path_override_requires_explicit_opt_in(monkeypatch, tmp_path):
     from triton.backends.ascend import utils as ascend_utils
 
@@ -1156,6 +1332,29 @@ def test_no_zfh_guest_runner_uses_external_fp16_helpers():
     assert "void __triton_trace_next_head_store_rewrite_post(" in src
 
 
+def test_ttadapter_guest_trace_generation_keeps_stride_repair_placeholder(monkeypatch):
+    from triton.backends.ascend import cpu_driver as ascend_cpu_driver
+
+    monkeypatch.setenv("TRITON_QEMU_GUEST_TRACE", "1")
+
+    packed_metadata = {
+        "target_features": "+m,+a,+f,+d,+c,+v,+zvl128b",
+        "qemu_total_memref_args": 1,
+        "qemu_hidden_memref_args": 0,
+        "qemu_pointer_arg_order": [0],
+        "qemu_trailing_launch_args": 6,
+        "qemu_launch_arg_layout": "program_num_program_id",
+    }
+
+    src = ascend_cpu_driver._generate_riscv_guest_src(
+        [("arg0", "*fp16")], "_fwd_kernel", packed_metadata
+    )
+
+    assert "void memrefCopy" in src
+    assert 'trace_literal("TRACE memrefCopy rank=");' in src
+    assert "effectiveDstStrides = repairedDstStrides;" in src
+
+
 def test_explicit_guest_memref_copy_trace_reads_live_regs_and_rewrites_repaired_strides(monkeypatch):
     from triton.backends.ascend import cpu_driver as ascend_cpu_driver
 
@@ -1198,6 +1397,8 @@ def test_explicit_guest_memref_copy_trace_reads_live_regs_and_rewrites_repaired_
     assert "traceTrackLaterNextHead = 1;" in src
     assert "traceEnableNextHeadStoreBypass = 1;" in src
     assert "traceNextHeadStoreBypassIndex = 0;" in src
+    assert 'trace_literal(" src16=");' in src
+    assert 'trace_literal(" dst16=");' in src
     assert "callerRa == 0x15daaul" in src
     assert 'trace_literal("TRACE next-head-direct-arm caller-ra=");' in src
     assert 'trace_qword_window("TRACE next-head-direct-arm frame", (const ulong *)(callerFrame - 0x150), 16);' in src

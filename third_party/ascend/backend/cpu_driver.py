@@ -43,6 +43,10 @@ def _is_riscv_qemu_mode(metadata) -> bool:
     return target_triple.startswith("riscv64")
 
 
+def _env_flag_enabled(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() not in ("", "0", "false", "no")
+
+
 def _normalize_asm_source(kernel):
     return kernel if isinstance(kernel, str) else kernel.decode("utf-8")
 
@@ -152,6 +156,20 @@ def _guest_memref_copy_repair_strides(dst_sizes, dst_strides, elem_size, *, allo
 
 
 _GUEST_MALLOC_RETURN_REWRITE_RULES = (
+    {
+        "caller_ra": 0x1314C,
+        "size": 32832,
+        "resume_ra": 0x131B8,
+        "raw_slot_offset": -472,
+        "aligned_slot_offset": -144,
+    },
+    {
+        "caller_ra": 0x15BB2,
+        "size": 32832,
+        "resume_ra": 0x15C26,
+        "raw_slot_offset": -472,
+        "aligned_slot_offset": -144,
+    },
     {
         "caller_ra": 0x13BAC,
         "size": 32832,
@@ -901,12 +919,7 @@ def _generate_riscv_explicit_hivm_guest_src(signature_items, kernel_name: str, p
             "fp64": 8,
         }[ty[1:]]
 
-    guest_trace_enabled = os.getenv("TRITON_QEMU_GUEST_TRACE", "").strip().lower() not in (
-        "",
-        "0",
-        "false",
-        "no",
-    )
+    guest_trace_enabled = _env_flag_enabled("TRITON_QEMU_GUEST_TRACE")
     explicit_abi_args = packed_metadata.get("qemu_explicit_abi_args", [])
     if not explicit_abi_args:
         raise RuntimeError("Missing explicit HIVM ABI metadata for RISCV guest launcher")
@@ -1899,8 +1912,19 @@ __attribute__((used, noinline)) ulong __triton_maybe_bypass_next_head_extend_sto
       trace_literal(" dst=");
       trace_u64((ulong)(dstPtr + writeIndex));
       trace_literal(" bytes=");
-  trace_s64(elemSize);
-  trace_literal("\\n");
+      trace_s64(elemSize);
+      if (elemSize >= 2) {
+        trace_literal(" src16=");
+        trace_u64((ulong)(*(const unsigned short *)(srcPtr + readIndex)));
+        trace_literal(" dst16=");
+        trace_u64((ulong)(*(const unsigned short *)(dstPtr + writeIndex)));
+      } else if (elemSize == 1) {
+        trace_literal(" src8=");
+        trace_u64((ulong)(*(const unsigned char *)(srcPtr + readIndex)));
+        trace_literal(" dst8=");
+        trace_u64((ulong)(*(const unsigned char *)(dstPtr + writeIndex)));
+      }
+      trace_literal("\\n");
     }
 """
         memref_trace_repair_block = """  if (repairDstStrides) {
@@ -2356,12 +2380,7 @@ def _generate_riscv_guest_src(signature_items, kernel_name: str, packed_metadata
         and trailing_launch_args == 6
         and total_memref_args > 0
     )
-    guest_trace_enabled = os.getenv("TRITON_QEMU_GUEST_TRACE", "").strip().lower() not in (
-        "",
-        "0",
-        "false",
-        "no",
-    )
+    guest_trace_enabled = _env_flag_enabled("TRITON_QEMU_GUEST_TRACE")
 
     extern_args: List[str] = []
     scalar_extern_args: List[str] = []
@@ -2517,6 +2536,7 @@ def _generate_riscv_guest_src(signature_items, kernel_name: str, packed_metadata
         trace_after_grid = ""
         trace_after_tensor_setup = ""
         memref_trace_block = ""
+        memref_trace_repair_block = ""
         if guest_trace_enabled:
             trace_helpers = """static ulong trace_cstr_len(const char *text) {
   ulong len = 0;
@@ -3108,6 +3128,51 @@ def _emit_runtime_artifact(packed_metadata, name: str, content, binary: bool):
         out_path.write_text(content)
 
 
+def _emit_qemu_partition_debug_artifacts(
+    packed_metadata,
+    debug_prefix: str,
+    cmd,
+    meta_path: Path,
+    ptr_paths,
+    stdout_text: str,
+    stderr_text: str,
+):
+    _emit_runtime_artifact(
+        packed_metadata,
+        f"{debug_prefix}_command.json",
+        json.dumps(cmd, indent=2),
+        binary=False,
+    )
+    _emit_runtime_artifact(
+        packed_metadata,
+        f"{debug_prefix}_meta.bin",
+        meta_path.read_bytes(),
+        binary=True,
+    )
+    for ptr_path in ptr_paths:
+        staged_path = Path(ptr_path)
+        _emit_runtime_artifact(
+            packed_metadata,
+            f"{debug_prefix}_{staged_path.name}",
+            staged_path.read_bytes(),
+            binary=True,
+        )
+    if stdout_text:
+        _emit_runtime_artifact(
+            packed_metadata,
+            f"{debug_prefix}_stdout.txt",
+            stdout_text,
+            binary=False,
+        )
+    if stderr_text:
+        _emit_runtime_artifact(
+            packed_metadata,
+            f"{debug_prefix}_stderr.txt",
+            stderr_text,
+            binary=False,
+        )
+
+
 # TODO: temporarily fake CPUUtils class
 class CPUUtils(object):
     def __new__(cls):
@@ -3309,6 +3374,8 @@ def _launch_single_riscv_partition(
     qemu_executable = packed_metadata.get("qemu_executable", "qemu-riscv64")
     qemu_sysroot = packed_metadata.get("qemu_sysroot", "")
     qemu_cpu = packed_metadata.get("qemu_cpu", "")
+    qemu_stack_size = int(packed_metadata.get("qemu_stack_size", 0) or 0)
+    keep_success_artifacts = _env_flag_enabled("TRITON_QEMU_SAVE_SUCCESS_ARTIFACTS")
 
     ptr_paths = []
     staged_tensors = []
@@ -3344,45 +3411,23 @@ def _launch_single_riscv_partition(
         if qemu_sysroot:
             cmd += ["-L", qemu_sysroot]
         cmd += [elf_path, str(meta_path), str(grid_x), str(grid_y), str(grid_z), *ptr_paths]
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        env = os.environ.copy()
+        if qemu_stack_size > 0 and "QEMU_STACK_SIZE" not in env:
+            env["QEMU_STACK_SIZE"] = str(qemu_stack_size)
+        result = subprocess.run(cmd, capture_output=True, text=True, env=env)
         if result.returncode != 0:
             debug_prefix = f"partition{partition_id}_qemu"
-            _emit_runtime_artifact(
-                packed_metadata,
-                f"{debug_prefix}_command.json",
-                json.dumps(cmd, indent=2),
-                binary=False,
+            _emit_qemu_partition_debug_artifacts(
+                packed_metadata, debug_prefix, cmd, meta_path, ptr_paths, result.stdout, result.stderr
             )
-            _emit_runtime_artifact(
-                packed_metadata,
-                f"{debug_prefix}_meta.bin",
-                meta_path.read_bytes(),
-                binary=True,
-            )
-            for ptr_path in ptr_paths:
-                staged_path = Path(ptr_path)
-                _emit_runtime_artifact(
-                    packed_metadata,
-                    f"{debug_prefix}_{staged_path.name}",
-                    staged_path.read_bytes(),
-                    binary=True,
-                )
-            if result.stdout:
-                _emit_runtime_artifact(
-                    packed_metadata,
-                    f"{debug_prefix}_stdout.txt",
-                    result.stdout,
-                    binary=False,
-                )
-            if result.stderr:
-                _emit_runtime_artifact(
-                    packed_metadata,
-                    f"{debug_prefix}_stderr.txt",
-                    result.stderr,
-                    binary=False,
-                )
             raise subprocess.CalledProcessError(
                 result.returncode, cmd, output=result.stdout, stderr=result.stderr
+            )
+
+        if keep_success_artifacts:
+            debug_prefix = f"partition{partition_id}_qemu_success"
+            _emit_qemu_partition_debug_artifacts(
+                packed_metadata, debug_prefix, cmd, meta_path, ptr_paths, result.stdout, result.stderr
             )
 
         for original, host_tensor, ptr_path in staged_tensors:
