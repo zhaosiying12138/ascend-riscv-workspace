@@ -41,3 +41,13 @@ Solution: Derive the explicit launcher ABI from the actual HIVM argument list an
 Constraints: This fix only addresses ABI packing after scalar elimination. It does not replace the need for separate validation of pointer ordering and hidden memref conventions.
 Validation Evidence: Before the fix, `artifacts/vecadd-bigblock-auto/summary.json` failed with a guest SIGSEGV. After the fix, `artifacts/vecadd-bigblock-fix/summary.json` passed, and `artifacts/vecadd-bigblock-fix/.../metadata.json` records the corrected explicit HIVM ABI with one surviving user scalar.
 Source Rounds: 1
+
+## Lesson: Official RISCV QEMU FlashAttention Needs A Larger Guest Stack
+Lesson ID: BL-20260419-riscv-qemu-stack-budget
+Scope: triton-ascend/third_party/ascend/backend/compiler.py; triton-ascend/third_party/ascend/backend/cpu_driver.py
+Problem Description: The official FlashAttention forward accepted cases can compile to a complete RISC-V ELF/disasm artifact stack and still die in public `qemu-riscv64` execution with `SIGSEGV` before any numerical validation runs.
+Root Cause: The public QEMU user-mode path inherited the default 8 MiB guest stack, but the linked `_fwd_kernel` plus runtime/libm call chain consumed enough stack to hit QEMU's first-page guard (`SEGV_ACCERR` at `stack_base + 0xff0`). This was a launch-budget problem, not a compile or ELF-generation failure.
+Solution: Default the `riscv64-qemu` launcher metadata to a 32 MiB guest stack and pass it through the public launcher as `QEMU_STACK_SIZE`, while still allowing explicit override through `TRITON_QEMU_STACK_SIZE`.
+Constraints: This fix only covers the user-mode QEMU launch budget. It does not remove the existing FlashAttention-specific runtime repair logic that may still influence causal numerics.
+Validation Evidence: `artifacts/flashattn-forward-round2-final/summary.json` passed with both accepted cases `completed = true` and `pass = true`; targeted runtime tests in `triton-ascend/python/test/unit/runtime/test_driver.py` passed after the launcher propagated the stack size.
+Source Rounds: 2
