@@ -253,6 +253,39 @@ def test_bishengir_opt_prefers_pinned_workspace_build(monkeypatch, tmp_path):
     assert ascend_compiler._get_bishengir_opt_path() == str(pinned_opt)
 
 
+def test_bishengir_opt_override_requires_explicit_opt_in(monkeypatch, tmp_path):
+    from triton.backends.ascend import compiler as ascend_compiler
+    from triton.backends.ascend import utils as ascend_utils
+
+    workspace_root = tmp_path / "workspace"
+    pinned_bin = workspace_root / "build" / "ascendnpu-ir-pinned" / "bin"
+    override_bin = tmp_path / "override" / "bin"
+    pinned_bin.mkdir(parents=True)
+    override_bin.mkdir(parents=True)
+
+    pinned_opt = pinned_bin / "bishengir-opt"
+    override_opt = override_bin / "bishengir-opt"
+    pinned_opt.write_text("")
+    override_opt.write_text("")
+    pinned_opt.chmod(0o755)
+    override_opt.chmod(0o755)
+
+    fake_utils = workspace_root / "triton-ascend" / "third_party" / "ascend" / "backend" / "utils.py"
+    fake_utils.parent.mkdir(parents=True)
+    fake_utils.write_text("# test")
+
+    monkeypatch.setattr(ascend_utils, "__file__", str(fake_utils))
+    monkeypatch.setattr(ascend_utils.shutil, "which", lambda _: None)
+    monkeypatch.setenv("TRITON_BISHENGIR_OPT_PATH", str(override_opt))
+    monkeypatch.delenv("TRITON_ALLOW_LLVM_BASELINE_OVERRIDE", raising=False)
+
+    assert ascend_compiler._get_bishengir_opt_path() == str(pinned_opt)
+
+    monkeypatch.setenv("TRITON_ALLOW_LLVM_BASELINE_OVERRIDE", "1")
+
+    assert ascend_compiler._get_bishengir_opt_path() == str(override_opt)
+
+
 def test_mlir_path_prefers_pinned_workspace_build(monkeypatch, tmp_path):
     from triton.backends.ascend import utils as ascend_utils
 
@@ -270,6 +303,35 @@ def test_mlir_path_prefers_pinned_workspace_build(monkeypatch, tmp_path):
     monkeypatch.delenv("MLIR_ROOT", raising=False)
 
     assert ascend_utils._get_mlir_path("bin", "mlir-opt") == str(mlir_tool)
+
+
+def test_mlir_path_override_requires_explicit_opt_in(monkeypatch, tmp_path):
+    from triton.backends.ascend import utils as ascend_utils
+
+    workspace_root = tmp_path / "workspace"
+    pinned_tool = workspace_root / "build" / "ascendnpu-ir-pinned" / "tools" / "mlir" / "tools" / "mlir-opt"
+    override_root = tmp_path / "override"
+    override_tool = override_root / "bin" / "mlir-opt"
+    pinned_tool.parent.mkdir(parents=True)
+    override_tool.parent.mkdir(parents=True)
+    pinned_tool.write_text("")
+    override_tool.write_text("")
+    pinned_tool.chmod(0o755)
+    override_tool.chmod(0o755)
+
+    fake_utils = workspace_root / "triton-ascend" / "third_party" / "ascend" / "backend" / "utils.py"
+    fake_utils.parent.mkdir(parents=True)
+    fake_utils.write_text("# test")
+
+    monkeypatch.setattr(ascend_utils, "__file__", str(fake_utils))
+    monkeypatch.setenv("MLIR_ROOT", str(override_root))
+    monkeypatch.delenv("TRITON_ALLOW_LLVM_BASELINE_OVERRIDE", raising=False)
+
+    assert ascend_utils._get_mlir_path("bin", "mlir-opt") == str(pinned_tool)
+
+    monkeypatch.setenv("TRITON_ALLOW_LLVM_BASELINE_OVERRIDE", "1")
+
+    assert ascend_utils._get_mlir_path("bin", "mlir-opt") == str(override_tool)
 
 
 def test_guest_memref_copy_repair_fixes_corrupt_public_descriptor():
@@ -973,6 +1035,35 @@ def test_llvm_path_falls_back_to_standalone_install(monkeypatch, tmp_path):
     monkeypatch.delenv("LLVM_ROOT", raising=False)
 
     assert ascend_utils._get_llvm_path("bin", "clang") == str(clang_tool)
+
+
+def test_llvm_path_override_requires_explicit_opt_in(monkeypatch, tmp_path):
+    from triton.backends.ascend import utils as ascend_utils
+
+    workspace_root = tmp_path / "workspace"
+    pinned_tool = workspace_root / "install" / "llvm20-standalone" / "bin" / "clang"
+    override_root = tmp_path / "override"
+    override_tool = override_root / "bin" / "clang"
+    pinned_tool.parent.mkdir(parents=True)
+    override_tool.parent.mkdir(parents=True)
+    pinned_tool.write_text("")
+    override_tool.write_text("")
+    pinned_tool.chmod(0o755)
+    override_tool.chmod(0o755)
+
+    fake_utils = workspace_root / "triton-ascend" / "third_party" / "ascend" / "backend" / "utils.py"
+    fake_utils.parent.mkdir(parents=True)
+    fake_utils.write_text("# test")
+
+    monkeypatch.setattr(ascend_utils, "__file__", str(fake_utils))
+    monkeypatch.setenv("LLVM_ROOT", str(override_root))
+    monkeypatch.delenv("TRITON_ALLOW_LLVM_BASELINE_OVERRIDE", raising=False)
+
+    assert ascend_utils._get_llvm_path("bin", "clang") == str(pinned_tool)
+
+    monkeypatch.setenv("TRITON_ALLOW_LLVM_BASELINE_OVERRIDE", "1")
+
+    assert ascend_utils._get_llvm_path("bin", "clang") == str(override_tool)
 
 
 def test_riscv_guest_helper_sources_gate_on_zfh():
