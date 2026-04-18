@@ -172,6 +172,20 @@ def get_reported_vectorize_width(metadata: dict, dtype):
     return infer_vectorize_width(dtype, metadata.get("target_features", get_effective_target_features()))
 
 
+def safe_choose_inner_block_size(dtype, block_size: int):
+    try:
+        return choose_inner_block_size(dtype, block_size), None
+    except Exception as error:
+        return None, f"{type(error).__name__}: {error}"
+
+
+def safe_load_case_metadata(case_dir: Path, previous_metadata_paths):
+    try:
+        return load_case_metadata(case_dir, previous_metadata_paths), None
+    except Exception as error:
+        return {}, f"{type(error).__name__}: {error}"
+
+
 def run_case(case_dir: Path, size: int, block_size: int, num_blocks: int, num_stages: int, previous_metadata_paths):
     dtype_name = os.environ.get("TRITON_VECADD_DTYPE", "float16").strip().lower()
     dtype_map = {
@@ -238,8 +252,8 @@ def build_case_error(
         "float32": torch.float32,
     }
     dtype = dtype_map.get(dtype_name, torch.float16)
-    inner_block_size = choose_inner_block_size(dtype, block_size)
-    metadata = load_case_metadata(case_dir, previous_metadata_paths)
+    inner_block_size, inner_block_size_error = safe_choose_inner_block_size(dtype, block_size)
+    metadata, metadata_error = safe_load_case_metadata(case_dir, previous_metadata_paths)
     result = {
         "size": size,
         "dtype": str(dtype),
@@ -256,6 +270,13 @@ def build_case_error(
         "completed": False,
         "error": f"{type(error).__name__}: {error}",
     }
+    error_context = {}
+    if inner_block_size_error is not None:
+        error_context["block_size_sub_error"] = inner_block_size_error
+    if metadata_error is not None:
+        error_context["metadata_error"] = metadata_error
+    if error_context:
+        result["error_context"] = error_context
     write_json(case_dir / "validation.json", result)
     return result
 

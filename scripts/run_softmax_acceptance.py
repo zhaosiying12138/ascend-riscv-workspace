@@ -85,8 +85,9 @@ def run_case(case_dir: Path, rows: int, cols: int, block_size: int):
         BLOCK_SIZE=block_size,
         emit_artifacts_dir=str(case_dir),
     )
-    reference = torch.softmax(x, dim=1)
-    abs_err = (output - reference).abs()
+    host_output = output.detach().cpu()
+    reference = torch.softmax(x.detach().cpu(), dim=1)
+    abs_err = (host_output - reference).abs()
     denom = torch.maximum(reference.abs(), torch.full_like(reference, 1e-6))
     rel_err = abs_err / denom
     result = {
@@ -97,7 +98,7 @@ def run_case(case_dir: Path, rows: int, cols: int, block_size: int):
         "artifact_dir": str(case_dir),
         "max_abs_err": float(abs_err.max().item()),
         "max_rel_err": float(rel_err.max().item()),
-        "pass": bool(torch.allclose(output, reference, atol=1e-6, rtol=1e-6)),
+        "pass": bool(torch.allclose(host_output, reference, atol=1e-6, rtol=1e-6)),
         "completed": True,
     }
     write_json(case_dir / "validation.json", result)
