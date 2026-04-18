@@ -73,14 +73,14 @@ def min_dot_size(target: GPUTarget):
 
 DEFAULT_RISCV_TARGET_TRIPLE = "riscv64-unknown-linux-gnu"
 DEFAULT_RISCV_TARGET_CPU = "generic-rv64"
-DEFAULT_RISCV_TARGET_FEATURES = "+m,+a,+f,+d,+c,+v,+zvl128b"
+DEFAULT_RISCV_TARGET_FEATURES = "+m,+a,+f,+d,+c,+v,+zvl128b,+zfh,+zvfh"
 DEFAULT_RISCV_TARGET_ABI = "lp64d"
 DEFAULT_RISCV_DATA_LAYOUT = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
 
 
 def _riscv_march_from_target_features(target_features: str) -> str:
     if not target_features:
-        return "rv64gcv_zvl128b"
+        return "rv64gcv_zvl128b_zfh_zvfh"
 
     enabled_features = {}
     feature_order = []
@@ -377,7 +377,7 @@ def _record_riscv_explicit_hivm_launcher_abi(ttadapter: str, hivm: str, metadata
             }
         )
 
-    if remaining_scalar_indices or launch_arg_count != 3:
+    if launch_arg_count != 3:
         return
 
     metadata["qemu_explicit_abi_args"] = abi_args
