@@ -66,8 +66,17 @@ def run_independent_partition_smoke(cpu_driver, artifact_root: Path):
     def fake_materialize(_elf_bytes, _packed_metadata):
         return "/tmp/fake.elf"
 
-    def fake_launch(_elf_path, _signature_items, _packed_metadata, partition_args, partition_id):
-        calls.append(partition_id)
+    def fake_launch(
+        _elf_path,
+        _signature_items,
+        _packed_metadata,
+        partition_args,
+        partition_id,
+        grid_x,
+        grid_y,
+        grid_z,
+    ):
+        calls.append((partition_id, grid_x, grid_y, grid_z))
         a, b, out = partition_args
         out.copy_(a + b)
 
@@ -98,7 +107,7 @@ def run_independent_partition_smoke(cpu_driver, artifact_root: Path):
         "qemu_partition_linkages_json": json.dumps([]),
     }
     launcher(1, 1, 1, 0, b"elf", packed, None, None, None, a, b, out)
-    assert calls == [0, 1], calls
+    assert calls == [(0, 1, 1, 1), (1, 1, 1, 1)], calls
     assert torch.allclose(out, a + b)
     plan = json.loads((artifact_root / "partition_independent" / "partition_plan.json").read_text())
     assert plan["partition_count"] == 2
@@ -110,8 +119,17 @@ def run_dependency_partition_smoke(cpu_driver, artifact_root: Path):
     def fake_materialize(_elf_bytes, _packed_metadata):
         return "/tmp/fake.elf"
 
-    def fake_launch(_elf_path, _signature_items, _packed_metadata, partition_args, partition_id):
-        calls.append(partition_id)
+    def fake_launch(
+        _elf_path,
+        _signature_items,
+        _packed_metadata,
+        partition_args,
+        partition_id,
+        grid_x,
+        grid_y,
+        grid_z,
+    ):
+        calls.append((partition_id, grid_x, grid_y, grid_z))
         a, b, out = partition_args
         out.copy_(a + b)
 
@@ -151,7 +169,7 @@ def run_dependency_partition_smoke(cpu_driver, artifact_root: Path):
         ),
     }
     launcher(1, 1, 1, 0, b"elf", packed, None, None, None, a, b, out)
-    assert calls == [0, 1], calls
+    assert calls == [(0, 1, 1, 1), (1, 1, 1, 1)], calls
     expected = torch.empty_like(a)
     expected[:2] = a[:2] + b[:2]
     expected[2:] = expected[:2] + b[2:]

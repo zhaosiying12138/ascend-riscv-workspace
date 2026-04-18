@@ -51,3 +51,13 @@ Solution: Default the `riscv64-qemu` launcher metadata to a 32 MiB guest stack a
 Constraints: This fix only covers the user-mode QEMU launch budget. It does not remove the existing FlashAttention-specific runtime repair logic that may still influence causal numerics.
 Validation Evidence: `artifacts/flashattn-forward-round2-final/summary.json` passed with both accepted cases `completed = true` and `pass = true`; targeted runtime tests in `triton-ascend/python/test/unit/runtime/test_driver.py` passed after the launcher propagated the stack size.
 Source Rounds: 2
+
+## Lesson: Partitioned Head-Axis FlashAttention Must Rewrite Local Strides
+Lesson ID: BL-20260419-riscv-partitioned-head-strides
+Scope: triton-ascend/third_party/ascend/backend/cpu_driver.py
+Problem Description: The supported official partitioned FlashAttention public path can emit `partition_plan.json` and complete both accepted cases, yet still return all-`NaN` outputs after splitting `Q/K/V/Out/Lse/TMP` across the head axis.
+Root Cause: The partition planner handed head-axis tensor views to the QEMU launcher, but `_write_tensor_bytes()` stages every tensor through `.detach().cpu().contiguous()`. The kernel therefore consumed a dense local buffer while the scalar stride arguments (`stride_q*`, `stride_k*`, `stride_v*`, `stride_o*`) still described the original global layout.
+Solution: When the planner slices a head-axis partition for `Q`, `K`, `V`, or `Out`, rewrite the matching stride scalar arguments to the staged contiguous local layout and keep `nheads` synchronized with the local slice.
+Constraints: This lesson only covers the current forward accepted path where partitioned tensor staging is contiguous and the relevant FlashAttention stride scalars are explicit user arguments. Other partition schemes may need different local stride handling.
+Validation Evidence: Before the fix, `artifacts/flashattn-forward-round3-partition-head/summary.json` recorded `NaN` errors for both accepted cases. After the fix, `artifacts/flashattn-forward-round3-partition-head-fix/summary.json` passed both accepted cases, and the new unit test `test_partition_plan_rewrites_head_axis_stride_scalars_for_contiguous_staging` passed.
+Source Rounds: 3
