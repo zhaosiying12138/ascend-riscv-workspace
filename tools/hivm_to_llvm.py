@@ -141,6 +141,7 @@ def main():
     subprocess.check_call(
         [
             args.mlir_translate,
+            "--allow-unregistered-dialect",
             str(llvm_mlir_path),
             "--mlir-to-llvmir",
             "-o",
