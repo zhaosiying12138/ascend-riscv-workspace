@@ -66,9 +66,13 @@ def is_power_of_two(value: int):
     return value > 0 and (value & (value - 1)) == 0
 
 
+def get_tensor_device():
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
 def run_case(case_dir: Path, rows: int, cols: int, block_size: int):
     dtype = torch.float32
-    device = "cuda"
+    device = get_tensor_device()
     x = torch.randn((rows, cols), device=device, dtype=dtype)
     output = torch.empty_like(x)
     softmax_kernel[(rows,)](
@@ -129,8 +133,6 @@ def main():
     parser.add_argument("--guest-trace", action="store_true", help="Enable guest trace logging")
     args = parser.parse_args()
 
-    if not torch.cuda.is_available():
-        raise SystemExit("CUDA is required to drive the public Triton kernel entry point")
     if args.block_size < args.cols:
         raise SystemExit("--block-size must be at least --cols")
     if not is_power_of_two(args.block_size):

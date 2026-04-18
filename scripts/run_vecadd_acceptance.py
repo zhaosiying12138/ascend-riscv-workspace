@@ -80,6 +80,10 @@ def get_effective_target_features():
     return os.environ.get("TRITON_CPU_TARGET_FEATURES", "").strip() or DEFAULT_RISCV_TARGET_FEATURES
 
 
+def get_tensor_device():
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
 def parse_target_features(target_features: str):
     enabled = {}
     for raw_feature in target_features.split(","):
@@ -178,7 +182,7 @@ def run_case(case_dir: Path, size: int, block_size: int, num_blocks: int, num_st
         raise ValueError(f"Unsupported TRITON_VECADD_DTYPE={dtype_name!r}")
     dtype = dtype_map[dtype_name]
     inner_block_size = choose_inner_block_size(dtype, block_size)
-    device = "cuda"
+    device = get_tensor_device()
     a = torch.randn(size, device=device, dtype=dtype)
     b = torch.randn(size, device=device, dtype=dtype)
     output = torch.empty_like(a)
@@ -268,9 +272,6 @@ def main():
     parser.add_argument("--qemu-sysroot", default="", help="Optional QEMU sysroot override")
     parser.add_argument("--guest-trace", action="store_true", help="Enable guest trace logging")
     args = parser.parse_args()
-
-    if not torch.cuda.is_available():
-        raise SystemExit("CUDA is required to drive the public Triton kernel entry point")
 
     os.environ["TRITON_ACTIVE_BACKEND"] = "ascend"
     os.environ["TRITON_CPU_BACKEND_ARCH"] = "riscv64-qemu"
