@@ -1,0 +1,20 @@
+[submodule "thirdparty/triton-ascend"]
+	path = thirdparty/triton-ascend
+	url = git@github.com:zhaosiying12138/ascend-riscv-workspace.git
+	branch = submodules/triton-ascend
+[submodule "thirdparty/AscendNPU-IR"]
+	path = thirdparty/AscendNPU-IR
+	url = git@github.com:zhaosiying12138/ascend-riscv-workspace.git
+	branch = submodules/ascendnpu-ir
+[submodule "thirdparty/flash-attention"]
+	path = thirdparty/flash-attention
+	url = https://github.com/Dao-AILab/flash-attention.git
+	branch = main
+[submodule "thirdparty/qemu"]
+	path = thirdparty/qemu
+	url = https://gitlab.com/qemu-project/qemu.git
+	branch = master
+[submodule "thirdparty/llvm-project"]
+	path = thirdparty/llvm-project
+	url = https://github.com/llvm/llvm-project.git
+	branch = main
