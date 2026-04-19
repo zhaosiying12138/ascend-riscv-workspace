@@ -145,18 +145,31 @@ def configure_guest_trace_env(enabled: bool):
         os.environ.pop("TRITON_QEMU_GUEST_TRACE", None)
 
 
-def run_case(mod, artifact_dir: Path, causal: bool, abs_tol: float, rel_tol: float):
+def print_tensor_comparison(reference: torch.Tensor, output: torch.Tensor, *, causal: bool):
+    print(f"causal={causal}")
+    print(reference)
+    print(output)
+    print(
+        "The maximum difference between torch and triton is "
+        f"{torch.max(torch.abs(reference - output))}"
+    )
+
+
+def run_case(mod, artifact_dir: Path, causal: bool, abs_tol: float, rel_tol: float, print_results: bool):
     batch, heads, seqlen, d = 1, 2, 128, 64
     device = "cuda"
     dtype = torch.float16
     case_dir = artifact_dir / ("causal" if causal else "noncausal")
     case_dir.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(1 if causal else 0)
     q = torch.randn((batch, seqlen, heads, d), device=device, dtype=dtype)
     k = torch.randn((batch, seqlen, heads, d), device=device, dtype=dtype)
     v = torch.randn((batch, seqlen, heads, d), device=device, dtype=dtype)
     with emit_case_artifacts(mod, case_dir):
         out, _, _ = mod._flash_attn_forward(q, k, v, bias=None, causal=causal, softmax_scale=None)
     ref = reference_flash_attn(q, k, v, causal)
+    if print_results:
+        print_tensor_comparison(ref.detach().cpu(), out.detach().cpu(), causal=causal)
     max_abs_err = float((out - ref).abs().max().item())
     denom = torch.maximum(ref.abs(), torch.full_like(ref, 1e-6))
     max_rel_err = float(((out - ref).abs() / denom).max().item())
@@ -245,6 +258,7 @@ def main():
         default=DEFAULT_REL_TOL,
         help="Relative error threshold for accepted forward cases",
     )
+    parser.add_argument("--print-results", action="store_true", help="Print torch/triton outputs and max diff")
     args = parser.parse_args()
 
     if not torch.cuda.is_available():
@@ -276,7 +290,16 @@ def main():
     for causal in (False, True):
         case_dir = artifact_dir / ("causal" if causal else "noncausal")
         try:
-            results.append(run_case(mod, artifact_dir, causal=causal, abs_tol=args.abs_tol, rel_tol=args.rel_tol))
+            results.append(
+                run_case(
+                    mod,
+                    artifact_dir,
+                    causal=causal,
+                    abs_tol=args.abs_tol,
+                    rel_tol=args.rel_tol,
+                    print_results=args.print_results,
+                )
+            )
         except Exception as error:  # noqa: PERF203 - acceptance gate should record the failure before exiting
             case_dir.mkdir(parents=True, exist_ok=True)
             result = build_case_error_result(case_dir, causal, args.abs_tol, args.rel_tol, error)

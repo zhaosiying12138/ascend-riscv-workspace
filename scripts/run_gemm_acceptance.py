@@ -83,6 +83,15 @@ def get_tensor_device():
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
+def print_tensor_comparison(reference: torch.Tensor, output: torch.Tensor):
+    print(reference)
+    print(output)
+    print(
+        "The maximum difference between torch and triton is "
+        f"{torch.max(torch.abs(reference - output))}"
+    )
+
+
 def run_case(
     case_dir: Path,
     m: int,
@@ -91,6 +100,7 @@ def run_case(
     block_size_m: int,
     block_size_n: int,
     block_size_k: int,
+    print_results: bool,
 ):
     dtype = torch.float32
     device = get_tensor_device()
@@ -113,6 +123,8 @@ def run_case(
     )
     host_output = c.detach().cpu()
     reference = torch.matmul(a.detach().cpu(), b.detach().cpu())
+    if print_results:
+        print_tensor_comparison(reference, host_output)
     abs_err = (host_output - reference).abs()
     denom = torch.maximum(reference.abs(), torch.full_like(reference, 1e-6))
     rel_err = abs_err / denom
@@ -168,6 +180,7 @@ def main():
     parser.add_argument("--qemu-cpu", default="", help="Optional QEMU CPU model/property string")
     parser.add_argument("--qemu-sysroot", default="", help="Optional QEMU sysroot override")
     parser.add_argument("--guest-trace", action="store_true", help="Enable guest trace logging")
+    parser.add_argument("--print-results", action="store_true", help="Print torch/triton outputs and max diff")
     args = parser.parse_args()
 
     if not all(is_power_of_two(value) for value in (args.block_size_m, args.block_size_n, args.block_size_k)):
@@ -196,6 +209,7 @@ def main():
             args.block_size_m,
             args.block_size_n,
             args.block_size_k,
+            args.print_results,
         )
     except Exception as error:
         result = build_case_error(case_dir, args, error)
