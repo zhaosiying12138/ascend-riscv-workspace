@@ -23,16 +23,18 @@ def softmax_kernel(
 ):
     row_idx = tl.program_id(0)
     row_start_ptr = input_ptr + row_idx * input_row_stride
+    row_offsets = tl.arange(0, 1)
     col_offsets = tl.arange(0, BLOCK_SIZE)
-    input_ptrs = row_start_ptr + col_offsets
-    mask = col_offsets < n_cols
+    block_offsets = row_offsets[:, None] * BLOCK_SIZE + col_offsets[None, :]
+    input_ptrs = row_start_ptr + block_offsets
+    mask = block_offsets < n_cols
     row = tl.load(input_ptrs, mask=mask, other=-float("inf"))
-    row_minus_max = row - tl.max(row, axis=0)
+    row_minus_max = row - tl.max(row, axis=1)
     numerator = tl.exp(row_minus_max)
-    denominator = tl.sum(numerator, axis=0)
+    denominator = tl.sum(numerator, axis=1)
     output = numerator / denominator
     output_row_start_ptr = output_ptr + row_idx * output_row_stride
-    output_ptrs = output_row_start_ptr + col_offsets
+    output_ptrs = output_row_start_ptr + block_offsets
     tl.store(output_ptrs, output, mask=mask)
 
 
