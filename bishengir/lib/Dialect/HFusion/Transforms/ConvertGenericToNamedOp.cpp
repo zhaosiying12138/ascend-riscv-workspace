@@ -149,6 +149,61 @@ static bool isConstantOp(linalg::GenericOp genericOp, T cst) {
          (bodyOp != nullptr && llvm::any_of(bodyOp->getOperands(), isConstant));
 }
 
+static std::optional<hfusion::CompareFn>
+selectComparePredicate(Operation *bodyOp) {
+  if (auto cmpIOp = dyn_cast_or_null<arith::CmpIOp>(bodyOp)) {
+    switch (cmpIOp.getPredicate()) {
+    case arith::CmpIPredicate::eq:
+      return CompareFn::veq;
+    case arith::CmpIPredicate::ne:
+      return CompareFn::vne;
+    case arith::CmpIPredicate::slt:
+      return CompareFn::vlt;
+    case arith::CmpIPredicate::ult:
+      return CompareFn::vult;
+    case arith::CmpIPredicate::sgt:
+      return CompareFn::vgt;
+    case arith::CmpIPredicate::ugt:
+      return CompareFn::vugt;
+    case arith::CmpIPredicate::sle:
+      return CompareFn::vle;
+    case arith::CmpIPredicate::ule:
+      return CompareFn::vule;
+    case arith::CmpIPredicate::sge:
+      return CompareFn::vge;
+    case arith::CmpIPredicate::uge:
+      return CompareFn::vuge;
+    }
+  }
+  if (auto cmpFOp = dyn_cast_or_null<arith::CmpFOp>(bodyOp)) {
+    switch (cmpFOp.getPredicate()) {
+    case arith::CmpFPredicate::OEQ:
+      return CompareFn::veq;
+    case arith::CmpFPredicate::ONE:
+      return CompareFn::vne;
+    case arith::CmpFPredicate::OLT:
+      return CompareFn::vlt;
+    case arith::CmpFPredicate::OGT:
+      return CompareFn::vgt;
+    case arith::CmpFPredicate::OLE:
+      return CompareFn::vle;
+    case arith::CmpFPredicate::OGE:
+      return CompareFn::vge;
+    case arith::CmpFPredicate::ULT:
+      return CompareFn::vult;
+    case arith::CmpFPredicate::UGT:
+      return CompareFn::vugt;
+    case arith::CmpFPredicate::ULE:
+      return CompareFn::vule;
+    case arith::CmpFPredicate::UGE:
+      return CompareFn::vuge;
+    default:
+      return std::nullopt;
+    }
+  }
+  return std::nullopt;
+}
+
 static bool isReluOp(linalg::GenericOp genericOp) {
   if (getOpName(genericOp) != "arith.maximumf")
     return false;
@@ -280,6 +335,34 @@ static Operation *createCastNamedOp(linalg::GenericOp genericOp,
       ValueRange{genericOp.getOutputs()[0]}, ArrayRef{modeAttr, typeAttr});
 }
 
+static Operation *createCompareNamedOp(linalg::GenericOp genericOp,
+                                       PatternRewriter &rewriter) {
+  if (genericOp.getInputs().size() != 2 || genericOp.getOutputs().size() != 1)
+    return nullptr;
+  auto predicate = selectComparePredicate(getSingleComputeOp(genericOp));
+  if (!predicate.has_value())
+    return nullptr;
+
+  auto compareAttr = rewriter.getAttr<hfusion::CompareFnAttr>(predicate.value());
+  auto fnAttr = rewriter.getNamedAttr(
+      hfusion::CompareFnAttr::getMnemonic(), compareAttr);
+  return rewriter.create<hfusion::CompareOp>(
+      genericOp.getLoc(), ValueRange(genericOp.getInputs()),
+      ValueRange(genericOp.getOutputs()), ArrayRef{fnAttr});
+}
+
+static Operation *createSelectNamedOp(linalg::GenericOp genericOp,
+                                      PatternRewriter &rewriter) {
+  if (genericOp.getInputs().size() != 3 || genericOp.getOutputs().size() != 1)
+    return nullptr;
+  if (!isa_and_nonnull<arith::SelectOp>(getSingleComputeOp(genericOp)))
+    return nullptr;
+
+  return rewriter.create<hfusion::SelectOp>(
+      genericOp.getLoc(), ValueRange(genericOp.getInputs()),
+      ValueRange(genericOp.getOutputs()));
+}
+
 static bool atLeastOneComputeOp(linalg::GenericOp genericOp) {
   Block &body = genericOp.getRegion().front();
   auto yieldOp = dyn_cast<linalg::YieldOp>(body.getTerminator());
@@ -301,6 +384,14 @@ struct ConvertElemwiseLinalgGenericOps
     }
     if (Operation *castOp = createCastNamedOp(op, rewriter)) {
       rewriter.replaceOp(op, castOp->getResults());
+      return success();
+    }
+    if (Operation *compareOp = createCompareNamedOp(op, rewriter)) {
+      rewriter.replaceOp(op, compareOp->getResults());
+      return success();
+    }
+    if (Operation *selectOp = createSelectNamedOp(op, rewriter)) {
+      rewriter.replaceOp(op, selectOp->getResults());
       return success();
     }
     auto attr = getElemwiseFunAttr(op);

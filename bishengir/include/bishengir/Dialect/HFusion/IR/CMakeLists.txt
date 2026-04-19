@@ -15,6 +15,21 @@ function(add_hfusion_ods_yaml_gen yaml_ast_file output_file)
   set(YAML_AST_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/${yaml_ast_file})
   set(GEN_ODS_FILE ${CMAKE_CURRENT_BINARY_DIR}/${output_file}.yamlgen.td)
   set(GEN_CPP_FILE ${CMAKE_CURRENT_BINARY_DIR}/${output_file}.yamlgen.cpp.inc)
+  set(HFUSION_ODS_YAML_GEN_CMD "${BISHENGIR_HFUSION_ODS_YAML_GEN_EXE}")
+  set(HFUSION_ODS_YAML_GEN_DEPS)
+  if("${HFUSION_ODS_YAML_GEN_CMD}" STREQUAL "")
+    # The tool directory may be configured after this directory. Resolve the
+    # eventual executable location directly so the custom command does not
+    # degenerate into executing the YAML input as a program.
+    set(HFUSION_ODS_YAML_GEN_CMD
+        "$<TARGET_FILE:bishengir-hfusion-ods-yaml-gen>")
+  else()
+    list(APPEND HFUSION_ODS_YAML_GEN_DEPS "${HFUSION_ODS_YAML_GEN_CMD}")
+  endif()
+  if(NOT "${BISHENGIR_HFUSION_ODS_YAML_GEN_TARGET}" STREQUAL "")
+    list(APPEND HFUSION_ODS_YAML_GEN_DEPS
+         "${BISHENGIR_HFUSION_ODS_YAML_GEN_TARGET}")
+  endif()
   set_source_files_properties(
     ${GEN_ODS_FILE}
     PROPERTIES GENERATED TRUE)
@@ -23,17 +38,16 @@ function(add_hfusion_ods_yaml_gen yaml_ast_file output_file)
     PROPERTIES GENERATED TRUE)
   add_custom_command(
     OUTPUT ${GEN_ODS_FILE} ${GEN_CPP_FILE}
-    COMMAND ${BISHENGIR_HFUSION_ODS_YAML_GEN_EXE} ${YAML_AST_SOURCE} -o-ods-decl=${GEN_ODS_FILE} -o-impl=${GEN_CPP_FILE}
+    COMMAND ${HFUSION_ODS_YAML_GEN_CMD} ${YAML_AST_SOURCE} -o-ods-decl=${GEN_ODS_FILE} -o-impl=${GEN_CPP_FILE}
     MAIN_DEPENDENCY
     ${YAML_AST_SOURCE}
     DEPENDS
-    ${BISHENGIR_HFUSION_ODS_YAML_GEN_EXE}
-    ${BISHENGIR_HFUSION_ODS_YAML_GEN_TARGET})
+    ${HFUSION_ODS_YAML_GEN_DEPS}
+    VERBATIM)
   add_custom_target(
     BiShengIR${output_file}YamlIncGen
     DEPENDS
-    ${BISHENGIR_HFUSION_ODS_YAML_GEN_EXE}
-    ${BISHENGIR_HFUSION_ODS_YAML_GEN_TARGET}
+    ${HFUSION_ODS_YAML_GEN_DEPS}
     ${GEN_ODS_FILE} ${GEN_CPP_FILE})
   list(APPEND LLVM_TARGET_DEPENDS ${GEN_ODS_FILE})
   set(LLVM_TARGET_DEPENDS ${LLVM_TARGET_DEPENDS} PARENT_SCOPE)

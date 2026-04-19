@@ -76,3 +76,17 @@ func.func @test_load_copy_write_source(%arg0: memref<4x128xf32>, %arg1: memref<4
   hivm.hir.copy ins(%subview : memref<4x128xf32>) outs(%arg1 : memref<4x128xf32>)
   return
 }
+
+// -----
+// CHECK-LABEL: func.func @test_load_copy_unknown_alias_user
+func.func @test_load_copy_unknown_alias_user(%arg0: memref<4x128xf32>, %arg1: memref<4x128xf32>, %arg2: memref<4x128xf32>) {
+  // CHECK: [[TMP:%.*]] = memref.alloc() : memref<4x128xf32>
+  // CHECK: hivm.hir.load ins(%arg0 : memref<4x128xf32>) outs([[TMP]] : memref<4x128xf32>)
+  // CHECK: hivm.hir.vadd ins([[TMP]], %arg2 : memref<4x128xf32>, memref<4x128xf32>) outs([[TMP]] : memref<4x128xf32>)
+  // CHECK: hivm.hir.copy ins([[TMP]] : memref<4x128xf32>) outs(%arg1 : memref<4x128xf32>)
+  %empty0 = memref.alloc() : memref<4x128xf32>
+  hivm.hir.load ins(%arg0 : memref<4x128xf32>) outs(%empty0 : memref<4x128xf32>)
+  hivm.hir.vadd ins(%empty0, %arg2 : memref<4x128xf32>, memref<4x128xf32>) outs(%empty0 : memref<4x128xf32>)
+  hivm.hir.copy ins(%empty0 : memref<4x128xf32>) outs(%arg1 : memref<4x128xf32>)
+  return
+}

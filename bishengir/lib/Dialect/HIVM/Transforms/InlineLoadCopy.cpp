@@ -247,7 +247,11 @@ static bool hasInterveningMemoryEffect(Value src, hivm::LoadOp matchedLoad,
         }
         enqueueViewOutputs(user);
       } else {
-        // Unknown op kind without memory effects interface
+        if (happensAfterLoadBeforeCopy(user, matchedLoad, copyOp)) {
+          LDBG("aliasSet Lookup found an intervening op without memory effect "
+               "interface; do not optimize\n");
+          return true;
+        }
       }
     }
   }
