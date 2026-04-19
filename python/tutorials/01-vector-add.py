@@ -34,6 +34,7 @@ maybe_run_riscv_qemu_acceptance(
         "1",
         "--num-stages",
         "1",
+        "--print-results",
     ],
 )
 
