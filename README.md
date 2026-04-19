@@ -281,9 +281,10 @@ TRITON_CPU_TARGET_FEATURES='+m,+a,+f,+d,+c,+v,+zvl128b,+zfh,+zvfh' \
 python triton-ascend/python/tutorials/01-vector-add.py
 ```
 
-LLVM IR / RISC-V ASM stdout dump：
+HIVM IR / LLVM IR / RISC-V ASM stdout dump：
 
 ```bash
+TRITON_RISCV_DUMP_HIVM_IR=1 python triton-ascend/python/tutorials/01-vector-add.py
 TRITON_RISCV_DUMP_LLVM_IR=1 python triton-ascend/python/tutorials/01-vector-add.py
 TRITON_RISCV_DUMP_ASM=1 python triton-ascend/python/tutorials/01-vector-add.py
 ```
@@ -291,6 +292,7 @@ TRITON_RISCV_DUMP_ASM=1 python triton-ascend/python/tutorials/01-vector-add.py
 同时打开：
 
 ```bash
+TRITON_RISCV_DUMP_HIVM_IR=1 \
 TRITON_RISCV_DUMP_LLVM_IR=1 \
 TRITON_RISCV_DUMP_ASM=1 \
 python triton-ascend/python/tutorials/01-vector-add.py
