@@ -18,6 +18,25 @@ In doing so, you will learn about:
 # Compute Kernel
 # --------------
 
+from _riscv_qemu_smoke import maybe_run_riscv_qemu_acceptance
+
+
+maybe_run_riscv_qemu_acceptance(
+    "run_vecadd_acceptance.py",
+    [
+        "--artifact-dir",
+        "artifacts/tutorials/vector-add",
+        "--size",
+        "256",
+        "--block-size",
+        "64",
+        "--num-blocks",
+        "1",
+        "--num-stages",
+        "1",
+    ],
+)
+
 import torch
 
 import triton

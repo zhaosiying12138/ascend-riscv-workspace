@@ -21,6 +21,30 @@ You will specifically learn about:
 # -----------
 #
 # Matrix multiplications are a key building block of most modern high-performance computing systems.
+
+from _riscv_qemu_smoke import maybe_run_riscv_qemu_acceptance
+
+
+maybe_run_riscv_qemu_acceptance(
+    "run_gemm_acceptance.py",
+    [
+        "--artifact-dir",
+        "artifacts/tutorials/gemm",
+        "--m",
+        "8",
+        "--n",
+        "8",
+        "--k",
+        "8",
+        "--block-size-m",
+        "1",
+        "--block-size-n",
+        "1",
+        "--block-size-k",
+        "8",
+    ],
+)
+
 # They are notoriously hard to optimize, hence their implementation is generally done by
 # hardware vendors themselves as part of so-called "kernel libraries" (e.g., cuBLAS).
 # Unfortunately, these libraries are often proprietary and cannot be easily customized

@@ -21,6 +21,23 @@ In doing so, you will learn about:
 # Custom GPU kernels for elementwise additions are educationally valuable but won't get you very far in practice.
 # Let us consider instead the case of a simple (numerically stabilized) softmax operation:
 
+from _riscv_qemu_smoke import maybe_run_riscv_qemu_acceptance
+
+
+maybe_run_riscv_qemu_acceptance(
+    "run_softmax_acceptance.py",
+    [
+        "--artifact-dir",
+        "artifacts/tutorials/softmax",
+        "--rows",
+        "4",
+        "--cols",
+        "8",
+        "--block-size",
+        "8",
+    ],
+)
+
 import torch
 
 import triton

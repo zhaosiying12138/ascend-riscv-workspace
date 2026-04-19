@@ -13,6 +13,19 @@ Extra Credits:
 
 """
 
+from _riscv_qemu_smoke import maybe_run_riscv_qemu_acceptance
+
+
+maybe_run_riscv_qemu_acceptance(
+    "run_flashattn_forward_acceptance.py",
+    [
+        "--flash-attn-root",
+        "flash-attention",
+        "--artifact-dir",
+        "artifacts/tutorials/flash-attention",
+    ],
+)
+
 import pytest
 import torch
 
