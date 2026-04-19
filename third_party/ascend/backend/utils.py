@@ -138,7 +138,10 @@ def _get_triton_adapter_opt_path() -> str:
 
 
 def _get_workspace_root() -> Path:
-    return Path(__file__).resolve().parents[4]
+    workspace_root = Path(__file__).resolve().parents[4]
+    if workspace_root.name == "thirdparty":
+        return workspace_root.parent
+    return workspace_root
 
 
 _PINNED_TOOLCHAIN_OVERRIDE_ENV = "TRITON_ALLOW_LLVM_BASELINE_OVERRIDE"

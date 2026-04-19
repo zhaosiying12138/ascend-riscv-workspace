@@ -167,6 +167,7 @@ def _maybe_dump_riscv_codegen_artifact(opt, name: str, content: Union[str, bytes
     if not _is_riscv_target(opt) or not isinstance(content, str):
         return
     dump_env = {
+        "kernel.hivm.mlir": "TRITON_RISCV_DUMP_HIVM_IR",
         "kernel.ll": "TRITON_RISCV_DUMP_LLVM_IR",
         "kernel.s": "TRITON_RISCV_DUMP_ASM",
     }.get(name)
