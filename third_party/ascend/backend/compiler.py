@@ -77,6 +77,7 @@ DEFAULT_RISCV_TARGET_FEATURES = "+m,+a,+f,+d,+c,+v,+zvl128b,+zfh,+zvfh"
 DEFAULT_RISCV_TARGET_ABI = "lp64d"
 DEFAULT_RISCV_DATA_LAYOUT = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
 DEFAULT_RISCV_QEMU_STACK_SIZE = 32 * 1024 * 1024
+_DUMPED_RISCV_CODEGEN_ARTIFACTS = set()
 
 
 def _riscv_march_from_target_features(target_features: str) -> str:
@@ -158,15 +159,42 @@ def _get_artifact_dir(metadata, opt):
     return artifact_dir
 
 
+def _env_flag_enabled(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() not in ("", "0", "false", "no")
+
+
+def _maybe_dump_riscv_codegen_artifact(opt, name: str, content: Union[str, bytes], out_path: Optional[Path]):
+    if not _is_riscv_target(opt) or not isinstance(content, str):
+        return
+    dump_env = {
+        "kernel.ll": "TRITON_RISCV_DUMP_LLVM_IR",
+        "kernel.s": "TRITON_RISCV_DUMP_ASM",
+    }.get(name)
+    if dump_env is None or not _env_flag_enabled(dump_env):
+        return
+
+    path_label = str(out_path) if out_path is not None else "<not written to artifacts>"
+    dump_key = (name, path_label)
+    if dump_key in _DUMPED_RISCV_CODEGEN_ARTIFACTS:
+        return
+    _DUMPED_RISCV_CODEGEN_ARTIFACTS.add(dump_key)
+    print(f"\n===== BEGIN {name} ({path_label}) =====", flush=True)
+    print(content, end="" if content.endswith("\n") else "\n", flush=True)
+    print(f"===== END {name} ({path_label}) =====\n", flush=True)
+
+
 def _emit_artifact(metadata, opt, name: str, content: Union[str, bytes]):
     artifact_dir = _get_artifact_dir(metadata, opt)
+    out_path = None
     if artifact_dir is None:
+        _maybe_dump_riscv_codegen_artifact(opt, name, content, out_path)
         return
     out_path = artifact_dir / name
     if isinstance(content, bytes):
         out_path.write_bytes(content)
     else:
         out_path.write_text(content)
+    _maybe_dump_riscv_codegen_artifact(opt, name, content, out_path)
 
 
 def _split_top_level_args(arg_text: str):

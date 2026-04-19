@@ -3220,6 +3220,44 @@ def _emit_qemu_partition_debug_artifacts(
         )
 
 
+def _truncate_log_text(text: str, limit: int = 4096) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n... truncated {len(text) - limit} bytes ..."
+
+
+def _emit_qemu_partition_execution_log(
+    packed_metadata,
+    partition_id: int,
+    cmd,
+    elf_path,
+    grid_x: int,
+    grid_y: int,
+    grid_z: int,
+    qemu_stack_size: int,
+    result,
+):
+    payload = {
+        "status": "passed" if result.returncode == 0 else "failed",
+        "executed_by_qemu": True,
+        "partition_id": partition_id,
+        "returncode": result.returncode,
+        "qemu_executable": str(cmd[0]) if cmd else "",
+        "command": [str(item) for item in cmd],
+        "kernel_elf": str(elf_path),
+        "grid": [int(grid_x), int(grid_y), int(grid_z)],
+        "qemu_stack_size": qemu_stack_size,
+        "stdout": _truncate_log_text(result.stdout or ""),
+        "stderr": _truncate_log_text(result.stderr or ""),
+    }
+    _emit_runtime_artifact(
+        packed_metadata,
+        f"partition{partition_id}_qemu_run.json",
+        json.dumps(payload, indent=2),
+        binary=False,
+    )
+
+
 # TODO: temporarily fake CPUUtils class
 class CPUUtils(object):
     def __new__(cls):
@@ -3462,6 +3500,17 @@ def _launch_single_riscv_partition(
         if qemu_stack_size > 0 and "QEMU_STACK_SIZE" not in env:
             env["QEMU_STACK_SIZE"] = str(qemu_stack_size)
         result = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        _emit_qemu_partition_execution_log(
+            packed_metadata,
+            partition_id,
+            cmd,
+            elf_path,
+            grid_x,
+            grid_y,
+            grid_z,
+            qemu_stack_size,
+            result,
+        )
         if result.returncode != 0:
             debug_prefix = f"partition{partition_id}_qemu"
             _emit_qemu_partition_debug_artifacts(
