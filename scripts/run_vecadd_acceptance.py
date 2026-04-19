@@ -186,7 +186,15 @@ def safe_load_case_metadata(case_dir: Path, previous_metadata_paths):
         return {}, f"{type(error).__name__}: {error}"
 
 
-def run_case(case_dir: Path, size: int, block_size: int, num_blocks: int, num_stages: int, previous_metadata_paths):
+def run_case(
+    case_dir: Path,
+    size: int,
+    block_size: int,
+    num_blocks: int,
+    num_stages: int,
+    previous_metadata_paths,
+    print_results: bool,
+):
     dtype_name = os.environ.get("TRITON_VECADD_DTYPE", "float16").strip().lower()
     dtype_map = {
         "float16": torch.float16,
@@ -213,6 +221,15 @@ def run_case(case_dir: Path, size: int, block_size: int, num_blocks: int, num_st
         emit_artifacts_dir=str(case_dir),
     )
     reference = a + b
+    output_torch = reference.detach().cpu()
+    output_triton = output.detach().cpu()
+    if print_results:
+        print(output_torch)
+        print(output_triton)
+        print(
+            "The maximum difference between torch and triton is "
+            f"{torch.max(torch.abs(output_torch - output_triton))}"
+        )
     max_abs_err = float((output - reference).abs().max().item())
     denom = torch.maximum(reference.abs(), torch.full_like(reference, 1e-6))
     max_rel_err = float(((output - reference).abs() / denom).max().item())
@@ -292,6 +309,7 @@ def main():
     parser.add_argument("--qemu-cpu", default="", help="Optional QEMU CPU model/property string")
     parser.add_argument("--qemu-sysroot", default="", help="Optional QEMU sysroot override")
     parser.add_argument("--guest-trace", action="store_true", help="Enable guest trace logging")
+    parser.add_argument("--print-results", action="store_true", help="Print torch/triton outputs and max diff")
     args = parser.parse_args()
 
     os.environ["TRITON_ACTIVE_BACKEND"] = "ascend"
@@ -315,6 +333,7 @@ def main():
             args.num_blocks,
             args.num_stages,
             previous_metadata_paths,
+            args.print_results,
         )
     except Exception as error:
         result = build_case_error(
