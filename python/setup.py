@@ -490,6 +490,38 @@ class CMakeBuild(build_ext):
         cmake_args += ["-DROCTRACER_INCLUDE_DIR=" + roctracer_include_dir]
         return cmake_args
 
+    def get_llvm_compat_cmake_args(self):
+        llvm_root = get_env_with_keys(["LLVM_SYSPATH"])
+        if not llvm_root:
+            return ["-DLLVM_MAJOR_VERSION_20_COMPATIBLE=ON"]
+        llvm_config = os.path.join(llvm_root, "bin", "llvm-config")
+        major = None
+        if os.path.exists(llvm_config):
+            try:
+                version = subprocess.check_output([llvm_config, "--version"], text=True).strip()
+                major = int(version.split(".", 1)[0])
+            except Exception:
+                major = None
+        if major is None:
+            llvm_config_header = os.path.join(llvm_root, "include", "llvm", "Config", "llvm-config.h")
+            if os.path.exists(llvm_config_header):
+                with open(llvm_config_header, "r") as f:
+                    for line in f:
+                        if line.startswith("#define LLVM_VERSION_MAJOR"):
+                            major = int(line.rsplit(" ", 1)[1].strip())
+                            break
+        if major is None:
+            return ["-DLLVM_MAJOR_VERSION_20_COMPATIBLE=ON"]
+
+        compat_args = []
+        if major >= 20:
+            compat_args.append("-DLLVM_MAJOR_VERSION_20_COMPATIBLE=ON")
+        if major >= 21:
+            compat_args.append("-DLLVM_MAJOR_VERSION_21_COMPATIBLE=ON")
+        if major >= 22:
+            compat_args.append("-DLLVM_MAJOR_VERSION_22_COMPATIBLE=ON")
+        return compat_args
+
     def build_extension(self, ext):
         lit_dir = shutil.which('lit')
         ninja_dir = shutil.which('ninja')
@@ -512,8 +544,8 @@ class CMakeBuild(build_ext):
             "-DCMAKE_VERBOSE_MAKEFILE:BOOL=ON", "-DPYTHON_INCLUDE_DIRS=" + python_include_dir,
             "-DTRITON_CODEGEN_BACKENDS=" + ';'.join([b.name for b in backends if not b.is_external]),
             "-DTRITON_PLUGIN_DIRS=" + ';'.join([b.src_dir for b in backends if b.is_external]),
-            "-DLLVM_MAJOR_VERSION_20_COMPATIBLE=ON"
         ]
+        cmake_args.extend(self.get_llvm_compat_cmake_args())
         if lit_dir is not None:
             cmake_args.append("-DLLVM_EXTERNAL_LIT=" + lit_dir)
         cmake_args.extend(thirdparty_cmake_args)

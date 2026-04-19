@@ -181,7 +181,7 @@ public:
       initialize(funcOp);
       funcOp.walk([&](CallOpInterface callOp) {
         auto callee = dyn_cast<FunctionOpInterface>(
-            callOp.resolveCallableInTable(&symbolTable));
+            call_interface_impl::resolveCallable(callOp, &symbolTable));
         update(callOp, callee);
       });
     }

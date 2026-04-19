@@ -1554,8 +1554,21 @@ def _str_to_dot_input_precision(input_precision, builder):
 
 
 def dot(lhs: tl.tensor, rhs: tl.tensor, acc: tl.tensor, input_precision: Optional[str], max_num_imprecise_acc: int,
-        out_dtype: tl.dtype, builder: ir.builder) -> tl.tensor:
+        out_dtype: tl.dtype, builder: ir.builder, trans_a: bool = False, trans_b: bool = False) -> tl.tensor:
     assert lhs.type.is_block() and rhs.type.is_block()
+
+    def _transpose_operand(operand: tl.tensor) -> tl.tensor:
+        rank = len(operand.shape)
+        if rank == 2:
+            return permute(operand, (1, 0), builder)
+        if rank == 3:
+            return permute(operand, (0, 2, 1), builder)
+        raise AssertionError(f"Unsupported operand rank for transpose in tl.dot: {rank}")
+
+    if trans_a:
+        lhs = _transpose_operand(lhs)
+    if trans_b:
+        rhs = _transpose_operand(rhs)
 
     if lhs.dtype.is_fp8() and rhs.dtype.is_fp8():
         # All combinations of supported fp8 x fp8 are permitted

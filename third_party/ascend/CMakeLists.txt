@@ -8,23 +8,27 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 set(ASCENDNPU_IR_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/AscendNPU-IR")
 set(ASCENDNPU_IR_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/AscendNPU-IR")
 
-set(BISHENGIR_ENABLE_A5_UNPUBLISHED_FEATURES ON)
-set(BISHENGIR_BUILD_STANDALONE_IR_ONLY ON)
+if(NOT TARGET BiShengIRHIVMDialect)
+  set(BISHENGIR_ENABLE_A5_UNPUBLISHED_FEATURES ON)
+  set(BISHENGIR_BUILD_STANDALONE_IR_ONLY ON)
 
-# Temporarily save and clear the RULE_LAUNCH_* attributes in the current directory to ensure AscendNPU-IR is not affected.
-get_property(_saved_launch_compile DIRECTORY PROPERTY RULE_LAUNCH_COMPILE)
-get_property(_saved_launch_link DIRECTORY PROPERTY RULE_LAUNCH_LINK)
-set_property(DIRECTORY PROPERTY RULE_LAUNCH_COMPILE "")
-set_property(DIRECTORY PROPERTY RULE_LAUNCH_LINK "")
+  # Temporarily save and clear the RULE_LAUNCH_* attributes in the current directory to ensure AscendNPU-IR is not affected.
+  get_property(_saved_launch_compile DIRECTORY PROPERTY RULE_LAUNCH_COMPILE)
+  get_property(_saved_launch_link DIRECTORY PROPERTY RULE_LAUNCH_LINK)
+  set_property(DIRECTORY PROPERTY RULE_LAUNCH_COMPILE "")
+  set_property(DIRECTORY PROPERTY RULE_LAUNCH_LINK "")
 
-add_subdirectory(${ASCENDNPU_IR_SRC_DIR} ${ASCENDNPU_IR_BINARY_DIR})
+  add_subdirectory(${ASCENDNPU_IR_SRC_DIR} ${ASCENDNPU_IR_BINARY_DIR})
 
-# restore properties
-set_property(DIRECTORY PROPERTY RULE_LAUNCH_COMPILE ${_saved_launch_compile})
-set_property(DIRECTORY PROPERTY RULE_LAUNCH_LINK ${_saved_launch_link})
+  # restore properties
+  set_property(DIRECTORY PROPERTY RULE_LAUNCH_COMPILE ${_saved_launch_compile})
+  set_property(DIRECTORY PROPERTY RULE_LAUNCH_LINK ${_saved_launch_link})
 
-include_directories(${ASCENDNPU_IR_SRC_DIR}/bishengir/include)
-include_directories(${ASCENDNPU_IR_BINARY_DIR}/bishengir/include) # Tablegen'd files
+  include_directories(${ASCENDNPU_IR_SRC_DIR}/bishengir/include)
+  include_directories(${ASCENDNPU_IR_BINARY_DIR}/bishengir/include) # Tablegen'd files
+else()
+  message(STATUS "[TA]Reusing external BiShengIR targets from the configured LLVM prefix")
+endif()
 
 add_subdirectory(include)
 add_subdirectory(lib)

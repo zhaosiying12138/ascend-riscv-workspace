@@ -1,4 +1,5 @@
 [submodule "third_party/ascend/AscendNPU-IR"]
 	path = third_party/ascend/AscendNPU-IR
-	url = https://gitcode.com/Ascend/AscendNPU-IR.git
-    depth = 1
+	url = git@github.com:zhaosiying12138/ascend-riscv-workspace.git
+	branch = submodules/ascendnpu-ir-triton-vendor
+	depth = 1

@@ -55,7 +55,6 @@ LogicalResult SharedMemoryAliasAnalysis::visitOperation(
   // Join all lattice elements
   for (auto *result : results)
     propagateIfChanged(result, result->join(aliasInfo));
-
   return success();
 }
 

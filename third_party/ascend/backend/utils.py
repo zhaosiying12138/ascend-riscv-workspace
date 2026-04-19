@@ -141,24 +141,108 @@ def _get_workspace_root() -> Path:
     return Path(__file__).resolve().parents[4]
 
 
-def _find_tool_with_fallback(env_var: str, relative_candidates) -> str:
-    env_root = os.getenv(env_var, "")
-    if env_root:
-        return os.path.join(env_root, *relative_candidates[0])
+_PINNED_TOOLCHAIN_OVERRIDE_ENV = "TRITON_ALLOW_LLVM_BASELINE_OVERRIDE"
 
+
+@functools.lru_cache(None)
+def _get_triton_pinned_llvm_hash() -> str:
+    hash_file = _get_workspace_root() / "triton-ascend" / "cmake" / "llvm-hash.txt"
+    try:
+        return hash_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _allow_pinned_toolchain_override() -> bool:
+    return os.getenv(_PINNED_TOOLCHAIN_OVERRIDE_ENV, "false").lower() in ("true", "1")
+
+
+def _workspace_shared_tool_roots():
     workspace_root = _get_workspace_root()
-    search_roots = [
+    return [
+        workspace_root / "install" / "llvm20-bishengir",
+        workspace_root / "build" / "llvm20-bishengir",
+        workspace_root / "install" / "llvm20-standalone",
+        workspace_root / "build" / "llvm20-standalone",
         workspace_root / "install" / "ascendnpu-ir-pinned",
         workspace_root / "build" / "ascendnpu-ir-pinned",
-        workspace_root / "install" / "llvm20-bishengir",
-        workspace_root / "install" / "llvm20-standalone",
     ]
-    for root in search_roots:
-        for rel in relative_candidates:
-            candidate = root.joinpath(*rel)
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate)
-    raise EnvironmentError(f"{env_var} is not set and no matching tool was found in the workspace.")
+
+
+def _is_riscv_cpu_backend_requested() -> bool:
+    return os.getenv("TRITON_CPU_BACKEND_ARCH", "").startswith("riscv64")
+
+
+@functools.lru_cache(None)
+def _llvm_root_supports_target(root_path: str, target_name: str) -> bool:
+    llc_path = Path(root_path) / "bin" / "llc"
+    if not (llc_path.is_file() and os.access(llc_path, os.X_OK)):
+        return False
+    try:
+        result = subprocess.run(
+            [str(llc_path), "--version"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    version_text = "\n".join(part for part in (result.stdout, result.stderr) if part)
+    return re.search(rf"^\s*{re.escape(target_name)}\s+-", version_text, re.M) is not None
+
+
+def _workspace_llvm_tool_roots():
+    roots = _workspace_shared_tool_roots()
+    if not _is_riscv_cpu_backend_requested():
+        return roots
+
+    supported_roots = [
+        root for root in roots if _llvm_root_supports_target(str(root), "riscv64")
+    ]
+    if not supported_roots:
+        return roots
+
+    unsupported_roots = [root for root in roots if root not in supported_roots]
+    return supported_roots + unsupported_roots
+
+
+def _first_executable_candidate(candidates) -> str:
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return ""
+
+
+def _pinned_toolchain_hint() -> str:
+    pinned_hash = _get_triton_pinned_llvm_hash()
+    if pinned_hash:
+        return (
+            f" Set {_PINNED_TOOLCHAIN_OVERRIDE_ENV}=1 to accept an explicit "
+            f"override for the pinned triton-ascend LLVM baseline {pinned_hash}."
+        )
+    return f" Set {_PINNED_TOOLCHAIN_OVERRIDE_ENV}=1 to accept an explicit override."
+
+
+def _find_tool_with_fallback(env_var: str, relative_candidates, *, tool_family: str = "") -> str:
+    workspace_roots = _workspace_llvm_tool_roots() if tool_family == "llvm" else _workspace_shared_tool_roots()
+    workspace_candidate = _first_executable_candidate(
+        [
+            root.joinpath(*rel)
+            for root in workspace_roots
+            for rel in relative_candidates
+        ]
+    )
+    env_root = os.getenv(env_var, "")
+    if env_root and _allow_pinned_toolchain_override():
+        return os.path.join(env_root, *relative_candidates[0])
+    if workspace_candidate:
+        return workspace_candidate
+    if env_root:
+        return os.path.join(env_root, *relative_candidates[0])
+    raise EnvironmentError(
+        f"{env_var} is not set and no matching tool was found in the pinned workspace toolchain."
+        f"{_pinned_toolchain_hint()}"
+    )
 
 
 def _get_mlir_path(path: str, *paths) -> str:
@@ -179,7 +263,7 @@ def _get_llvm_path(path: str, *paths) -> str:
     fallback_candidates = [requested]
     if path == "bin" and paths:
         fallback_candidates.append(("tools", paths[-1]))
-    return _find_tool_with_fallback("LLVM_ROOT", fallback_candidates)
+    return _find_tool_with_fallback("LLVM_ROOT", fallback_candidates, tool_family="llvm")
 
 
 def _get_npucompiler_path() -> str:
@@ -214,34 +298,46 @@ def _get_bisheng_path() -> str:
 
 
 def _get_bishengir_opt_path() -> str:
-    env_path = os.getenv("TRITON_BISHENGIR_OPT_PATH", "")
-    if env_path:
-        return env_path
     workspace_root = _get_workspace_root()
-    candidates = [
-        workspace_root / "build" / "ascendnpu-ir-pinned" / "bin" / "bishengir-opt",
+    pinned_candidates = [
         workspace_root / "install" / "ascendnpu-ir-pinned" / "bin" / "bishengir-opt",
+        workspace_root / "build" / "ascendnpu-ir-pinned" / "bin" / "bishengir-opt",
+    ]
+    fallback_candidates = [
         workspace_root / "build" / "ascendnpu-ir" / "bin" / "bishengir-opt",
         workspace_root / "AscendNPU-IR" / "build" / "bin" / "bishengir-opt",
         workspace_root / "AscendNPU-IR" / "build" / "ascendnpu-ir" / "bin" / "bishengir-opt",
     ]
-    for candidate in candidates:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
+    pinned_candidate = _first_executable_candidate(pinned_candidates)
+    env_path = os.getenv("TRITON_BISHENGIR_OPT_PATH", "")
+    if env_path and _allow_pinned_toolchain_override():
+        return env_path
+    if pinned_candidate:
+        return pinned_candidate
+    if env_path:
+        return env_path
+    fallback_candidate = _first_executable_candidate(fallback_candidates)
+    if fallback_candidate:
+        return fallback_candidate
     opt_path = shutil.which("bishengir-opt")
     if opt_path is not None:
         return opt_path
-    raise EnvironmentError("Couldn't find executable bishengir-opt or TRITON_BISHENGIR_OPT_PATH.")
+    raise EnvironmentError(
+        "Couldn't find executable bishengir-opt or TRITON_BISHENGIR_OPT_PATH."
+        + _pinned_toolchain_hint()
+    )
 
 
 def _get_ascendnpu_ir_hivm_tool_path() -> str:
-    env_path = os.getenv("TRITON_HIVM_TO_LLVM_TOOL", "")
-    if env_path:
-        return env_path
-    workspace_root = Path(__file__).resolve().parents[4]
+    workspace_root = _get_workspace_root()
     candidate = workspace_root / "AscendNPU-IR" / "tools" / "hivm_to_llvm.py"
+    env_path = os.getenv("TRITON_HIVM_TO_LLVM_TOOL", "")
+    if env_path and _allow_pinned_toolchain_override():
+        return env_path
     if candidate.is_file():
         return str(candidate)
+    if env_path:
+        return env_path
     raise EnvironmentError("Couldn't find AscendNPU-IR HIVM lowering tool script.")
 
 

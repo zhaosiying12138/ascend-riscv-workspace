@@ -895,8 +895,8 @@ public:
 
   LogicalResult initialize(Operation *top) override {
     WalkResult result = top->walk([&](Operation *op) {
-      ProgramPoint programPoint(op);
-      if (failed(visit(&programPoint)))
+      ProgramPoint *programPoint = getProgramPointAfter(op);
+      if (failed(visit(programPoint)))
         return WalkResult::interrupt();
       return WalkResult::advance();
     });

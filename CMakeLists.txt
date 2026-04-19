@@ -73,6 +73,25 @@ include(TableGen) # required by AddMLIR
 include(AddLLVM)
 include(AddMLIR)
 
+function(append_optional_llvm_library out_var lib_name)
+  if(TARGET ${lib_name})
+    list(APPEND ${out_var} ${lib_name})
+    set(${out_var} "${${out_var}}" PARENT_SCOPE)
+    return()
+  endif()
+
+  set(_llvm_static_lib
+      "${LLVM_LIBRARY_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}${lib_name}${CMAKE_STATIC_LIBRARY_SUFFIX}")
+  set(_llvm_shared_lib
+      "${LLVM_LIBRARY_DIR}/${CMAKE_SHARED_LIBRARY_PREFIX}${lib_name}${CMAKE_SHARED_LIBRARY_SUFFIX}")
+  if(EXISTS "${_llvm_static_lib}" OR EXISTS "${_llvm_shared_lib}")
+    list(APPEND ${out_var} ${lib_name})
+  else()
+    message(STATUS "Skipping unavailable optional LLVM library: ${lib_name}")
+  endif()
+  set(${out_var} "${${out_var}}" PARENT_SCOPE)
+endfunction()
+
 # Utilities
 function(add_triton_object name)
   cmake_parse_arguments(ARG "" "" "DEPENDS;LINK_LIBS" ${ARGN})
@@ -235,12 +254,19 @@ if(TRITON_BUILD_PYTHON_MODULE)
 
     # LLVM
     LLVMPasses
-    LLVMNVPTXCodeGen
-    # LLVMNVPTXAsmPrinter
-    LLVMAMDGPUCodeGen
-    LLVMAMDGPUAsmParser
 
   )
+  append_optional_llvm_library(TRITON_LIBRARIES LLVMNVPTXCodeGen)
+  # LLVMNVPTXAsmPrinter is not required for the current build.
+  append_optional_llvm_library(TRITON_LIBRARIES LLVMAMDGPUCodeGen)
+  append_optional_llvm_library(TRITON_LIBRARIES LLVMAMDGPUAsmParser)
+  # The Ascend CPU/QEMU path initializes the RISCV backend even when Triton is
+  # built on a non-RISCV host, so keep the RISCV target libraries in the shared
+  # extension link closure.
+  append_optional_llvm_library(TRITON_LIBRARIES LLVMRISCVCodeGen)
+  append_optional_llvm_library(TRITON_LIBRARIES LLVMRISCVAsmParser)
+  append_optional_llvm_library(TRITON_LIBRARIES LLVMRISCVDesc)
+  append_optional_llvm_library(TRITON_LIBRARIES LLVMRISCVInfo)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64" OR # Linux arm64
      CMAKE_SYSTEM_PROCESSOR MATCHES "arm64" OR # macOS arm64
      CMAKE_OSX_ARCHITECTURES MATCHES "arm64")  # also macOS arm64

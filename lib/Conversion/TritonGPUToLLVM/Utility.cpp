@@ -519,10 +519,7 @@ Value createLLVMIntegerConstant(OpBuilder &builder, Location loc, short width,
 
 LLVM::CallOp createLLVMCallOp(OpBuilder &builder, Location loc,
                               LLVMFuncOp funcOp, ValueRange args) {
-  auto op = builder.create<LLVM::CallOp>(loc, funcOp, args);
-  op.getProperties().setOpBundleSizes(builder.getDenseI32ArrayAttr({}));
-  op.getProperties().setOperandSegmentSizes({static_cast<int>(args.size()), 0});
-  return op;
+  return builder.create<LLVM::CallOp>(loc, funcOp, args);
 }
 
 LLVM::CallIntrinsicOp
@@ -530,8 +527,6 @@ createLLVMIntrinsicCallOp(OpBuilder &builder, Location loc, StringRef intrinsic,
                           TypeRange types, ValueRange args) {
   auto op = builder.create<LLVM::CallIntrinsicOp>(loc, types, args);
   op.getProperties().setIntrin(builder.getStringAttr(intrinsic));
-  op.getProperties().setOpBundleSizes(builder.getDenseI32ArrayAttr({}));
-  op.getProperties().setOperandSegmentSizes({static_cast<int>(args.size()), 0});
   return op;
 }
 

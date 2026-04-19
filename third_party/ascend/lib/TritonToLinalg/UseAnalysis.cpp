@@ -52,15 +52,9 @@ std::string stringifyUseType(UseType useTy) {
   return ret;
 }
 
-#if LLVM_VERSION_MAJOR >= 20
 LogicalResult
 triton::UseAnalysis::visitOperation(Operation *op, ArrayRef<UseInfo *> operands,
                                     ArrayRef<const UseInfo *> results) {
-#else
-void triton::UseAnalysis::visitOperation(Operation *op,
-                                         ArrayRef<UseInfo *> operands,
-                                         ArrayRef<const UseInfo *> results) {
-#endif
 
   if (op->getResults().size() == 1) {
     auto resultType = dyn_cast<ShapedType>(op->getResult(0).getType());
@@ -165,9 +159,7 @@ void triton::UseAnalysis::visitOperation(Operation *op,
           propagateResults(operand, results);
         }
       });
-#if LLVM_VERSION_MAJOR >= 20
   return success();
-#endif
 }
 
 void setMixUseRecursively(Operation *rootOp, bool applyRoot = true) {

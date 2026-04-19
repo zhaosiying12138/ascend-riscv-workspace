@@ -96,13 +96,8 @@ class UseAnalysis : public dataflow::SparseBackwardDataFlowAnalysis<UseInfo> {
 public:
   using SparseBackwardDataFlowAnalysis::SparseBackwardDataFlowAnalysis;
 
-#if LLVM_VERSION_MAJOR >= 20
   LogicalResult visitOperation(Operation *op, ArrayRef<UseInfo *> operands,
                                ArrayRef<const UseInfo *> results) override;
-#else
-  void visitOperation(Operation *op, ArrayRef<UseInfo *> operands,
-                      ArrayRef<const UseInfo *> results) override;
-#endif
 
   void visitBranchOperand(OpOperand &operand) override { return; }
 

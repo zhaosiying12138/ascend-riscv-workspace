@@ -686,7 +686,6 @@ LogicalResult TritonToLinalgPass::processDescriptorOperations(ModuleOp moduleOp)
     patterns.add<DescriptorConverter::DescriptorStoreConverter>(patterns.getContext());
 
     mlir::ConversionConfig config;
-    config.buildMaterializations = true;
     if (failed(applyPartialConversion(moduleOp, target, std::move(patterns), config))) {
         moduleOp->emitError("failed to convert tensor descriptor operations");
         return failure();
@@ -731,7 +730,7 @@ LogicalResult TritonToLinalgPass::processImplicitPermuteOperations(ModuleOp modu
   patterns.add<ImplicitPermute::AtomicCASConverter>(patterns.getContext());
   patterns.add<CannonicalizerConverter::SplatCmpConverter>(patterns.getContext());
 
-  if (failed(applyPatternsAndFoldGreedily(moduleOp, std::move(patterns)))) {
+  if (failed(applyPatternsGreedily(moduleOp, std::move(patterns)))) {
     LLVM_DEBUG({
       llvm::dbgs() << "ImplicitPermute: rewrite MemOp failed\n";
     });
@@ -825,7 +824,7 @@ void TritonToLinalgPass::runOnOperation() {
   RewritePatternSet canonicalizerPatterns(&getContext());
   // 1. Canonicalize load/store related patterns.
   this->populateTritonToLinalgCanonicalizationPatterns(canonicalizerPatterns);
-  if (failed(applyPatternsAndFoldGreedily(moduleOp,
+  if (failed(applyPatternsGreedily(moduleOp,
                                           std::move(canonicalizerPatterns)))) {
     moduleOp->emitError("failed to apply Canonicalizer Patterns");
     signalPassFailure();

@@ -716,7 +716,7 @@ void partitionTasks(triton::FuncOp &funcOp) {
   populateForOpDeadArgumentElimination(cleanUpPatterns);
   scf::ForOp::getCanonicalizationPatterns(cleanUpPatterns, funcOp.getContext());
   scf::IfOp::getCanonicalizationPatterns(cleanUpPatterns, funcOp.getContext());
-  if (applyPatternsAndFoldGreedily(funcOp, std::move(cleanUpPatterns))
+  if (applyPatternsGreedily(funcOp, std::move(cleanUpPatterns))
           .failed()) {
     llvm_unreachable("failed to clean up");
     // signalPassFailure();
