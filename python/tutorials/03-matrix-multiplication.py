@@ -42,6 +42,7 @@ maybe_run_riscv_qemu_acceptance(
         "1",
         "--block-size-k",
         "8",
+        "--print-results",
     ],
 )
 

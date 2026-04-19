@@ -23,6 +23,7 @@ maybe_run_riscv_qemu_acceptance(
         "flash-attention",
         "--artifact-dir",
         "artifacts/tutorials/flash-attention",
+        "--print-results",
     ],
 )
 
