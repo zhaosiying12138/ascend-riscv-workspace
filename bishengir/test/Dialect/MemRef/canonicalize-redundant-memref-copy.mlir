@@ -102,3 +102,25 @@ module {
     return %0 : memref<32x4xf32>
   }
 }
+
+// -----
+
+// CHECK-LABEL: @test_not_fold_copy_with_alias_write
+// CHECK: memref.copy
+// CHECK: memref.copy
+module {
+  func.func @test_not_fold_copy_with_alias_write(%arg0: memref<8xf32>, %arg1: memref<8xf32>) {
+    %c0 = arith.constant 0 : index
+    %c4 = arith.constant 4 : index
+    %tmp = memref.alloc() : memref<8xf32>
+    %src = memref.subview %arg0[0] [4] [1] : memref<8xf32> to memref<4xf32, strided<[1]>>
+    %mid = memref.subview %tmp[0] [4] [1] : memref<8xf32> to memref<4xf32, strided<[1]>>
+    %dst = memref.subview %arg1[0] [4] [1] : memref<8xf32> to memref<4xf32, strided<[1]>>
+    memref.copy %src, %mid : memref<4xf32, strided<[1]>> to memref<4xf32, strided<[1]>>
+    %value = memref.load %tmp[%c0] : memref<8xf32>
+    memref.store %value, %tmp[%c4] : memref<8xf32>
+    memref.copy %mid, %dst : memref<4xf32, strided<[1]>> to memref<4xf32, strided<[1]>>
+    memref.dealloc %tmp : memref<8xf32>
+    return
+  }
+}

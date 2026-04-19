@@ -19,11 +19,56 @@
 #if (!BISHENGIR_BUILD_STANDALONE_IR_ONLY)
 #include "mlir/Dialect/Utils/ExpandShapeUtils.h"
 #endif
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/IR/TypeUtilities.h"
 
 namespace {
 
 using namespace mlir;
+
+static bool isViewLikeOp(Operation *op) {
+  return isa<ViewLikeOpInterface>(op);
+}
+
+static void collectAliasClosure(Value root, DenseSet<Value> &closure) {
+  SmallVector<Value, 8> worklist;
+  auto enqueue = [&](Value value) {
+    if (isa<BaseMemRefType>(value.getType()) && closure.insert(value).second)
+      worklist.push_back(value);
+  };
+  enqueue(root);
+
+  while (!worklist.empty()) {
+    Value current = worklist.pop_back_val();
+    Operation *defOp = current.getDefiningOp();
+    if (!defOp || !isViewLikeOp(defOp))
+      continue;
+
+    for (Value operand : defOp->getOperands())
+      enqueue(operand);
+    for (Value result : defOp->getResults())
+      enqueue(result);
+  }
+}
+
+static bool happensBetween(Operation *candidate, Operation *start,
+                           Operation *end) {
+  if (candidate == start || candidate == end)
+    return false;
+
+  Block *candidateBlock = candidate->getBlock();
+  Block *startBlock = start->getBlock();
+  Block *endBlock = end->getBlock();
+
+  if (candidateBlock == startBlock && candidateBlock == endBlock)
+    return start->isBeforeInBlock(candidate) && candidate->isBeforeInBlock(end);
+  if (candidateBlock == startBlock)
+    return start->isBeforeInBlock(candidate);
+  if (candidateBlock == endBlock)
+    return candidate->isBeforeInBlock(end);
+
+  return true;
+}
 
 /// Return the canonical type of the result of a ReinterpretCastOp.
 struct ReinterpretCastReturnTypeCanonicalizer {
@@ -93,6 +138,11 @@ struct FoldRedundantCopy : public OpRewritePattern<memref::CopyOp> {
       // 2. avoid fold `copy A B; memory_effect(C); copy B C` to `copy A C`
       return failure();
     }
+    if (hasInterveningAliasUse(dst, copyOp, copyFromDst, skipCopyOps)) {
+      // avoid fold `copy A subview(B); memory_effect(B); copy subview(B) C`
+      // to `copy A C`
+      return failure();
+    }
 
     // create new copy source following the reshape trace on old copy source
     Value reshapeFromSrc = src;
@@ -139,6 +189,47 @@ struct FoldRedundantCopy : public OpRewritePattern<memref::CopyOp> {
       });
       return userBeforeAll || userAfterAll;
     });
+  }
+
+  bool hasInterveningAliasUse(Value buffer, Operation *copyOp,
+                              Operation *copyFromDst,
+                              const DenseSet<Operation *> &skipCopyOps) const {
+    DenseSet<Value> aliasSet;
+    collectAliasClosure(buffer, aliasSet);
+    SmallVector<Value, 8> worklist(aliasSet.begin(), aliasSet.end());
+    DenseSet<Operation *> visitedOps;
+
+    auto enqueueAliasValues = [&](Operation *op) {
+      for (Value operand : op->getOperands()) {
+        if (!isa<BaseMemRefType>(operand.getType()))
+          continue;
+        if (aliasSet.insert(operand).second)
+          worklist.push_back(operand);
+      }
+      for (Value result : op->getResults()) {
+        if (!isa<BaseMemRefType>(result.getType()))
+          continue;
+        if (aliasSet.insert(result).second)
+          worklist.push_back(result);
+      }
+    };
+
+    while (!worklist.empty()) {
+      Value current = worklist.pop_back_val();
+      for (Operation *user : current.getUsers()) {
+        if (skipCopyOps.contains(user))
+          continue;
+        if (!visitedOps.insert(user).second)
+          continue;
+        if (isViewLikeOp(user)) {
+          enqueueAliasValues(user);
+          continue;
+        }
+        if (happensBetween(user, copyOp, copyFromDst))
+          return true;
+      }
+    }
+    return false;
   }
 
   // Returns the single user of src except for `skipOp`

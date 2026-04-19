@@ -3,6 +3,12 @@ set(LLVM_LINK_COMPONENTS
   Support
   )
 
+if(TARGET bishengir-hfusion-ods-yaml-gen)
+  set(BISHENGIR_HFUSION_ODS_YAML_GEN_EXE $<TARGET_FILE:bishengir-hfusion-ods-yaml-gen> CACHE INTERNAL "" FORCE)
+  set(BISHENGIR_HFUSION_ODS_YAML_GEN_TARGET bishengir-hfusion-ods-yaml-gen CACHE INTERNAL "" FORCE)
+  return()
+endif()
+
 # New bishengir-hfusion-ods-yaml-gen.
 add_mlir_tool(bishengir-hfusion-ods-yaml-gen
   bishengir-hfusion-ods-yaml-gen.cpp
@@ -15,8 +21,14 @@ target_link_libraries(bishengir-hfusion-ods-yaml-gen PRIVATE
   )
 
 setup_host_tool(bishengir-hfusion-ods-yaml-gen BISHENGIR_HFUSION_ODS_YAML_GEN BISHENGIR_HFUSION_ODS_YAML_GEN_EXE BISHENGIR_HFUSION_ODS_YAML_GEN_TARGET)
+if("${BISHENGIR_HFUSION_ODS_YAML_GEN_EXE}" STREQUAL "")
+  set(BISHENGIR_HFUSION_ODS_YAML_GEN_EXE $<TARGET_FILE:bishengir-hfusion-ods-yaml-gen> CACHE INTERNAL "" FORCE)
+endif()
+if("${BISHENGIR_HFUSION_ODS_YAML_GEN_TARGET}" STREQUAL "")
+  set(BISHENGIR_HFUSION_ODS_YAML_GEN_TARGET bishengir-hfusion-ods-yaml-gen CACHE INTERNAL "" FORCE)
+endif()
 
-if(NOT ${BISHENGIR_HFUSION_ODS_YAML_GEN_EXE} STREQUAL "bishengir-hfusion-ods-yaml-gen")
+if(NOT "${BISHENGIR_HFUSION_ODS_YAML_GEN_EXE}" STREQUAL "bishengir-hfusion-ods-yaml-gen")
   add_custom_target(bishengir-hfusion-ods-yaml-gen-host DEPENDS ${BISHENGIR_HFUSION_ODS_YAML_GEN_EXE})
 
   if(NOT LLVM_BUILD_UTILS)
